@@ -208,8 +208,20 @@ static void draw_task(const char *title, const char *message, int percent)
         fill(s, 186, 439, 809, 9, edge);
         fill(s, 186, 439, percent * 809 / 100, 9, gold);
         right_text(s, 1089, 423, 82, LABEL, gold, label);
+        text(s, 186, 474, 905, SMALL, quiet, "B  Cancelar e guardar o parcial");
     }
     framebufferEnd(&display);
+}
+
+static void human_size(char *output, size_t capacity, double bytes, bool per_second)
+{
+    static const char *units[] = { "B", "KB", "MB", "GB", "TB" };
+    unsigned unit = 0;
+    while (bytes >= 1000.0 && unit < 4) {
+        bytes /= 1000.0;
+        ++unit;
+    }
+    snprintf(output, capacity, "%.1f %s%s", bytes, units[unit], per_second ? "/s" : "");
 }
 
 static void draw_details(Surface s, const Item *item, bool ready)
@@ -222,9 +234,10 @@ static void draw_details(Surface s, const Item *item, bool ready)
     text(s, 149, 330, 970, SMALL, quiet, "Versão do jogo");
     paragraph(s, 149, 358, 970, LABEL, soft_gold, item->requirement[0] ? item->requirement : "Não informada", 2);
     char size[48];
-    snprintf(size, sizeof size, "%.1f MiB", (double)item->size / 1048576.0);
+    human_size(size, sizeof size, (double)item->size, false);
+    text(s, 149, 423, 500, SMALL, quiet, "Tamanho do arquivo");
     text(s, 149, 444, 810, BODY, bright, item->file);
-    right_text(s, 1120, 444, 140, BODY, gold, size);
+    right_text(s, 1120, 423, 200, BODY, gold, size);
     if (ready) {
         text(s, 149, 499, 970, BODY, bright, "No DBI, navegue pelo microSD até a pasta abaixo.");
         text(s, 149, 534, 970, BODY, gold, "switch/xfoil/downloads/");
@@ -268,7 +281,7 @@ static void draw_catalog(Surface s, size_t server, size_t selected, const size_t
         const char *ext = strrchr(item->file, '.');
         if (ext) text(s, 816, y + 8, 160, SMALL, quiet, ext + 1);
         char size[45];
-        snprintf(size, sizeof size, "%.1f MiB", (double)item->size / 1048576.0);
+        human_size(size, sizeof size, (double)item->size, false);
         right_text(s, 1202, y + 8, 141, SMALL, quiet, size);
     }
 }

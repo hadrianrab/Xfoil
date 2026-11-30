@@ -1,4 +1,4 @@
-# Xfoil 0.5.1
+# Xfoil 0.5.2
 
 Homebrew para Nintendo Switch com interface escura e destaque amarelo.
 O catálogo pode vir de uma URL HTTPS ou de listas locais paginadas.
@@ -17,8 +17,13 @@ Os itens usam `title`, `file`, `url`, `size` e exatamente um checksum:
 precisam usar HTTPS.
 
 Na tela de detalhes, A baixa e confere o tamanho e o checksum; B cancela
-e guarda o parcial. O download pode ser retomado quando o servidor aceita
-HTTP Range. Os arquivos completos ficam em `switch/xfoil/downloads`. Parciais\nsem atividade são removidos após 24 horas na próxima abertura do app. O prazo\nusa o horário do arquivo no microSD e continua valendo após atualizar o Xfoil.
+e guarda o parcial. A lista mostra o tamanho real em unidades decimais (MB/GB), conforme o catálogo. Em detalhes, o título e o nome do arquivo distinguem jogo completo, atualização e DLC; por exemplo, o item de Breath of the Wild com “UPDATE 1.6” é o arquivo da atualização, não o jogo base.
+Durante o download, a tela mostra percentual, bytes baixados, bytes restantes, velocidade e tempo estimado.
+
+O download pode ser retomado quando o servidor aceita
+HTTP Range. Os arquivos completos ficam em `switch/xfoil/downloads`. Parciais
+sem atividade são removidos após 24 horas na próxima abertura do app. O prazo
+usa o horário do arquivo no microSD e continua valendo após atualizar o Xfoil.
 Links do Google Drive precisam estar compartilhados para qualquer pessoa
 com o link. A confirmação de download de arquivos grandes é tratada pelo
 Xfoil e não usa uma senha configurada no aplicativo.

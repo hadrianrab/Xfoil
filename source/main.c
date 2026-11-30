@@ -14,7 +14,7 @@
 #include "md5.h"
 
 #define DATA "sdmc:/switch/xfoil"
-#define APP_VERSION "0.5.1"
+#define APP_VERSION "0.5.2"
 #define DOWNLOADS DATA "/downloads"
 #define CLEANUP_PENDING DATA "/limpar-apos-dbi.txt"
 #define URL_CAP 1024
@@ -37,7 +37,11 @@ typedef struct { char title[97], file[97]; } LocalCatalog;
 typedef struct {
     FILE *file;
     curl_off_t remaining, offset, total;
-    int last_percent;
+    curl_off_t last_sample_bytes;
+    time_t last_sample_time;
+    time_t last_draw_time;
+    unsigned progress_frames;
+    double bytes_per_second;
     bool stopped, html;
 } Transfer;
 
@@ -539,10 +543,49 @@ static int progress(void *opaque, curl_off_t total, curl_off_t now,
         return 1;
     }
     if (transfer->total) {
+        time_t current_time = time(NULL);
+        curl_off_t downloaded = transfer->offset + now;
+        if (!transfer->last_sample_time) {
+            transfer->last_sample_time = current_time;
+            transfer->last_sample_bytes = downloaded;
+        } else if (current_time > transfer->last_sample_time) {
+            time_t seconds = current_time - transfer->last_sample_time;
+            transfer->bytes_per_second = (double)(downloaded - transfer->last_sample_bytes) /
+                                         (double)seconds;
+            transfer->last_sample_time = current_time;
+            transfer->last_sample_bytes = downloaded;
+        }
         int percent = (int)((transfer->offset + now) * 100 / transfer->total);
-        if (percent != transfer->last_percent && percent <= 100) {
-            draw_task("Baixando arquivo", "B  Cancelar e guardar o parcial", percent);
-            transfer->last_percent = percent;
+        bool refresh = current_time > transfer->last_draw_time;
+        if (!current_time && ++transfer->progress_frames >= 8) {
+            refresh = true;
+            transfer->progress_frames = 0;
+        }
+        if (refresh && percent <= 100) {
+            char downloaded_text[32], total_text[32], remaining_text[32], rate_text[32];
+            char eta[32], details[256];
+            human_size(downloaded_text, sizeof downloaded_text, (double)downloaded, false);
+            human_size(total_text, sizeof total_text, (double)transfer->total, false);
+            curl_off_t remaining = transfer->total > downloaded ? transfer->total - downloaded : 0;
+            human_size(remaining_text, sizeof remaining_text, (double)remaining, false);
+            if (transfer->bytes_per_second > 0.0) {
+                human_size(rate_text, sizeof rate_text, transfer->bytes_per_second, true);
+                uint64_t seconds = (uint64_t)((double)remaining / transfer->bytes_per_second);
+                if (seconds >= 3600)
+                    snprintf(eta, sizeof eta, "%lluh %02llum", (unsigned long long)(seconds / 3600),
+                             (unsigned long long)((seconds % 3600) / 60));
+                else
+                    snprintf(eta, sizeof eta, "%llum %02llus", (unsigned long long)(seconds / 60),
+                             (unsigned long long)(seconds % 60));
+            } else {
+                snprintf(rate_text, sizeof rate_text, "calculando");
+                snprintf(eta, sizeof eta, "calculando");
+            }
+            snprintf(details, sizeof details,
+                     "Baixado %s / %s | falta %s\nTaxa %s | tempo restante %s",
+                     downloaded_text, total_text, remaining_text, rate_text, eta);
+            draw_task("Baixando arquivo", details, percent);
+            transfer->last_draw_time = current_time;
         }
     }
     return 0;
@@ -727,7 +770,8 @@ static bool download(const Item *item)
             return false;
         }
         Transfer transfer = {.file = file, .remaining = item->size - offset,
-                             .offset = offset, .total = item->size, .last_percent = -1};
+                             .offset = offset, .total = item->size,
+                             .last_sample_bytes = offset};
         CURLcode result = transfer_file(item->url, &transfer);
         if (fclose(file) && result == CURLE_OK) result = CURLE_WRITE_ERROR;
         if (transfer.html) {
@@ -743,7 +787,8 @@ static bool download(const Item *item)
                 return false;
             }
             transfer = (Transfer){.file = file, .remaining = item->size - offset,
-                                  .offset = offset, .total = item->size, .last_percent = -1};
+                                  .offset = offset, .total = item->size,
+                                  .last_sample_bytes = offset};
             result = transfer_file(confirmed, &transfer);
             if (fclose(file) && result == CURLE_OK) result = CURLE_WRITE_ERROR;
         }
