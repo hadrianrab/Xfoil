@@ -234,13 +234,12 @@ static void draw_details(Surface s, const Item *item, bool ready)
 static void draw_catalog(Surface s, size_t server, size_t selected, const size_t *visible, size_t matches)
 {
     char meta[128];
-    snprintf(meta, sizeof meta, "%s %zu/%zu · %s",
-             local_catalog_mode ? "Lista" : "Servidor",
-             local_catalog_mode ? local_catalog_index + 1 : server + 1,
-             local_catalog_mode ? local_catalog_count : 4,
-             expire_downloads ? "Expiração em 8 horas" : "Expiração desligada");
+    if (local_catalog_mode)
+        snprintf(meta, sizeof meta, "Lista unificada");
+    else
+        snprintf(meta, sizeof meta, "Servidor %zu/4", server + 1);
     text(s, 43, 115, 900, SUBTITLE, bright, "Baixar do catálogo");
-    const char *source_name = local_catalog_mode ? local_catalogs[local_catalog_index].title :
+    const char *source_name = local_catalog_mode ? "Todas as listas locais em uma busca" :
                               (*sources[server] ? sources[server] : "Sem servidor configurado");
     text(s, 44, 162, 755, SMALL, quiet, source_name);
     right_text(s, 1235, 119, 430, SMALL, soft_gold, meta);
@@ -249,7 +248,7 @@ static void draw_catalog(Surface s, size_t server, size_t selected, const size_t
     box(s, 42, 197, 1196, 407, edge, shelf);
     if (!matches) {
         text(s, 67, 232, 1135, LABEL, bright, "Nenhum arquivo para mostrar");
-        const char *hint = local_catalog_mode ? "Pressione Y para carregar a lista local." :
+        const char *hint = local_catalog_mode ? "Pressione Y para carregar o catálogo unificado." :
                            (*sources[server] ? "Carregue o catálogo com Y ou ajuste a busca." :
                             "Use X para informar o endereço HTTPS do catálogo.");
         text(s, 67, 275, 1135, BODY, quiet, hint);
@@ -287,10 +286,9 @@ static void draw_hud(size_t server, size_t selected, const size_t *visible, size
         draw_catalog(s, server, selected, visible, matches);
         if (matches) key_hint(s, &x, "A", "Detalhes", true);
         key_hint(s, &x, "Y", "Carregar", !matches);
-        key_hint(s, &x, "X", local_catalog_mode ? "Lista externa" : "Editar", false);
-        key_hint(s, &x, "R", local_catalog_mode ? "Lista" : "Servidor", false);
+        key_hint(s, &x, "X", "Editar URL", false);
+        key_hint(s, &x, "R", local_catalog_mode ? "Servidores" : "Próxima fonte", false);
         key_hint(s, &x, "L", "Buscar", false);
-        key_hint(s, &x, "ZR", "Expiração", false);
     }
     x = 1126;
     key_hint(s, &x, "+", "Sair", false);

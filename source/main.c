@@ -1,28 +1,23 @@
 #include <ctype.h>
 #include <curl/curl.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 #include <switch.h>
 #include "cJSON.h"
 #include "md5.h"
 
 #define DATA "sdmc:/switch/xfoil"
-#define APP_VERSION "0.4.0"
+#define APP_VERSION "0.5.0"
 #define DOWNLOADS DATA "/downloads"
-#define RETENTION DATA "/retencao"
-#define EXPIRY_SETTING DATA "/expirar-8h"
-#define EXPIRY_SECONDS (8 * 60 * 60)
+#define CLEANUP_PENDING DATA "/limpar-apos-dbi.txt"
 #define URL_CAP 1024
-#define MAX_ITEMS 450
+#define MAX_ITEMS 8000
+#define HASH_SLOTS 16384
 #define MAX_LOCAL_CATALOGS 128
 #define LOCAL_INDEX_LIMIT (64 * 1024)
 #define CATALOG_LIMIT (1024 * 1024)
@@ -54,9 +49,11 @@ static Item *items;
 static size_t count;
 static char sources[4][URL_CAP], status[160], filter[97];
 static LocalCatalog local_catalogs[MAX_LOCAL_CATALOGS];
-static size_t local_catalog_count, local_catalog_index;
+static size_t local_catalog_count;
 static bool local_catalog_mode;
-static bool expire_downloads;
+static u64 navigation_button;
+static unsigned navigation_frames;
+static size_t local_hash_slots[HASH_SLOTS];
 
 #include "hud.inc"
 
@@ -99,84 +96,48 @@ static bool title_package(const char *file)
     return ext && (!strcasecmp(ext, ".nsp") || !strcasecmp(ext, ".xci"));
 }
 
-static bool valid_clock(time_t now)
+static bool mark_for_cleanup(const Item *item, const char *path)
 {
-    return now >= 1577836800;
-}
-
-static void mark_for_expiry(const Item *item, const char *path)
-{
-    time_t now = time(NULL);
     struct stat info;
-    if (!expire_downloads || !title_package(item->file) || !valid_clock(now) ||
+    if (!title_package(item->file) ||
         stat(path, &info) || !S_ISREG(info.st_mode))
-        return;
-    char marker[160];
-    snprintf(marker, sizeof marker, RETENTION "/%s", item->hash);
-    int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) return;
-    FILE *file = fdopen(fd, "w");
-    if (!file) {
-        close(fd);
-        remove(marker);
-        return;
+        return false;
+    FILE *marker = fopen(CLEANUP_PENDING, "wb");
+    if (!marker) return false;
+    bool ok = fprintf(marker, "%s\n%lld %lld\n", item->file,
+                      (long long)info.st_size, (long long)info.st_mtime) > 0;
+    if (fclose(marker) || !ok) {
+        remove(CLEANUP_PENDING);
+        return false;
     }
-    bool ok = fprintf(file, "%s\n%lld %lld %lld\n", item->file, (long long)info.st_size,
-                      (long long)info.st_mtime, (long long)now + EXPIRY_SECONDS) > 0;
-    if (fclose(file) || !ok) remove(marker);
+    return true;
 }
 
-static unsigned clear_expired(void)
+static void clear_pending_download(void)
 {
-    time_t now = time(NULL);
-    if (!expire_downloads || !valid_clock(now)) return 0;
-    DIR *directory = opendir(RETENTION);
-    if (!directory) return 0;
-    unsigned removed = 0;
-    struct dirent *entry;
-    while ((entry = readdir(directory))) {
-        size_t hash_length = strlen(entry->d_name);
-        if ((hash_length != 32 && hash_length != 64) ||
-            strspn(entry->d_name, "0123456789abcdef") != hash_length)
-            continue;
-        char marker[160], name[98], path[256];
-        snprintf(marker, sizeof marker, RETENTION "/%s", entry->d_name);
-        FILE *file = fopen(marker, "r");
-        if (!file) continue;
-        long long size, mtime, deadline;
-        bool read = fgets(name, sizeof name, file) && strchr(name, '\n') &&
-                    fscanf(file, "%lld %lld %lld", &size, &mtime, &deadline) == 3;
-        fclose(file);
-        if (!read || deadline < 1577836800 || deadline > now || size < 1) continue;
-        name[strcspn(name, "\r\n")] = 0;
-        if (!safe_file(name) || !title_package(name)) continue;
-        snprintf(path, sizeof path, DOWNLOADS "/%s", name);
-        struct stat info;
-        if (stat(path, &info)) {
-            if (errno == ENOENT) remove(marker);
-            continue;
-        }
-        if (!S_ISREG(info.st_mode) || info.st_size != size || info.st_mtime != mtime)
-            continue;
-        if (!remove(path)) {
-            remove(marker);
-            ++removed;
-        }
+    FILE *marker = fopen(CLEANUP_PENDING, "rb");
+    if (!marker) return;
+    char name[98], path[256];
+    long long size, mtime;
+    bool valid = fgets(name, sizeof name, marker) && strchr(name, '\n') &&
+                 fscanf(marker, "%lld %lld", &size, &mtime) == 2;
+    fclose(marker);
+    name[strcspn(name, "\r\n")] = 0;
+    if (!valid || size < 1 || !safe_file(name) || !title_package(name)) {
+        remove(CLEANUP_PENDING);
+        return;
     }
-    closedir(directory);
-    return removed;
-}
-
-static void toggle_expiry(void)
-{
-    if (expire_downloads) {
-        if (!remove(EXPIRY_SETTING) || errno == ENOENT) expire_downloads = false;
-    } else {
-        FILE *setting = fopen(EXPIRY_SETTING, "wb");
-        if (setting && !fclose(setting)) expire_downloads = true;
-    }
-    snprintf(status, sizeof status, "%s", expire_downloads ?
-             "Expiração ativa: novos NSP e XCI serão removidos após 8 horas." : "Expiração desativada.");
+    snprintf(path, sizeof path, DOWNLOADS "/%s", name);
+    struct stat info;
+    int file_status = stat(path, &info);
+    if (!file_status && S_ISREG(info.st_mode) &&
+        info.st_size == size && info.st_mtime == mtime && !remove(path))
+        snprintf(status, sizeof status, "Download removido após retorno do DBI: %.88s", name);
+    else if (file_status && errno == ENOENT)
+        snprintf(status, sizeof status, "Instalação pelo DBI concluída; o arquivo já não estava no microSD.");
+    else
+        snprintf(status, sizeof status, "Download mantido porque não foi possível confirmar o mesmo arquivo.");
+    remove(CLEANUP_PENDING);
 }
 
 static bool read_item(Item *item, const cJSON *object)
@@ -256,8 +217,63 @@ static void load_local_index(void)
     cJSON_Delete(root);
     local_catalog_mode = local_catalog_count > 0;
     if (local_catalog_mode)
-        snprintf(status, sizeof status, "%zu listas locais disponíveis. Pressione Y para carregar.",
+        snprintf(status, sizeof status, "%zu listas prontas para aparecer juntas. Pressione Y para carregar.",
                  local_catalog_count);
+}
+
+static bool append_local_page(const char *path, Item *destination, size_t *used)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    struct stat info;
+    if (fstat(fileno(file), &info) || info.st_size <= 0 || info.st_size > CATALOG_LIMIT) {
+        fclose(file);
+        return false;
+    }
+    size_t length = (size_t)info.st_size;
+    char *json = malloc(length + 1);
+    if (!json) {
+        fclose(file);
+        return false;
+    }
+    bool read_ok = fread(json, 1, length, file) == length && !ferror(file);
+    fclose(file);
+    json[length] = 0;
+    cJSON *root = read_ok ? cJSON_ParseWithLengthOpts(json, length + 1, NULL, true) : NULL;
+    free(json);
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(root, "files");
+    bool valid = cJSON_IsArray(list);
+    const cJSON *entry;
+    if (valid) {
+        cJSON_ArrayForEach(entry, list) {
+            if (*used >= MAX_ITEMS) break;
+            Item item;
+            if (!read_item(&item, entry)) continue;
+            uint64_t fingerprint = UINT64_C(1469598103934665603);
+            fingerprint ^= item.md5 ? 1U : 0U;
+            fingerprint *= UINT64_C(1099511628211);
+            for (const unsigned char *p = (const unsigned char *)item.hash; *p; ++p) {
+                fingerprint ^= *p;
+                fingerprint *= UINT64_C(1099511628211);
+            }
+            fingerprint ^= (uint64_t)item.size;
+            fingerprint *= UINT64_C(1099511628211);
+            size_t slot = (size_t)fingerprint & (HASH_SLOTS - 1);
+            while (local_hash_slots[slot]) {
+                const Item *previous = &destination[local_hash_slots[slot] - 1];
+                if (previous->md5 == item.md5 && previous->size == item.size &&
+                    !strcmp(previous->hash, item.hash))
+                    break;
+                slot = (slot + 1) & (HASH_SLOTS - 1);
+            }
+            if (local_hash_slots[slot]) continue;
+            destination[*used] = item;
+            local_hash_slots[slot] = *used + 1;
+            ++*used;
+        }
+    }
+    cJSON_Delete(root);
+    return valid;
 }
 
 static bool looks_like_html(const char *data, size_t length)
@@ -318,31 +334,35 @@ static bool html_attribute(const char *tag, const char *end, const char *name,
 {
     const char *p = tag;
     size_t wanted = strlen(name);
+    while (p < end && *p != '<') ++p;
+    if (p < end) ++p;
+    while (p < end && (isalnum((unsigned char)*p) || *p == '-' || *p == '_')) ++p;
     while (p < end) {
-        while (p < end && (*p == '<' || *p == '>' || isspace((unsigned char)*p) || *p == '/')) ++p;
+        while (p < end && (isspace((unsigned char)*p) || *p == '/' || *p == '>')) ++p;
+        if (p == end) break;
         const char *key = p;
         while (p < end && (isalnum((unsigned char)*p) || *p == '-' || *p == '_')) ++p;
         if (p == key) { ++p; continue; }
         size_t key_length = (size_t)(p - key);
         while (p < end && isspace((unsigned char)*p)) ++p;
-        if (p == end || *p != '=') {
-            while (p < end && !isspace((unsigned char)*p)) ++p;
-            continue;
-        }
-        ++p;
-        while (p < end && isspace((unsigned char)*p)) ++p;
-        if (p == end) break;
-        char quote = (*p == '"' || *p == '\'') ? *p++ : 0;
         const char *value = p;
-        while (p < end && (quote ? *p != quote : !isspace((unsigned char)*p) && *p != '>')) ++p;
+        size_t value_length = 0;
+        if (p < end && *p == '=') {
+            ++p;
+            while (p < end && isspace((unsigned char)*p)) ++p;
+            if (p == end) break;
+            char quote = (*p == '"' || *p == '\'') ? *p++ : 0;
+            value = p;
+            while (p < end && (quote ? *p != quote : !isspace((unsigned char)*p) && *p != '>')) ++p;
+            value_length = (size_t)(p - value);
+            if (quote && p < end) ++p;
+        }
         if (key_length == wanted && !strncasecmp(key, name, wanted)) {
-            size_t length = (size_t)(p - value);
-            if (!length || length >= capacity) return false;
-            memcpy(out, value, length);
-            out[length] = 0;
+            if (!value_length || value_length >= capacity) return false;
+            memcpy(out, value, value_length);
+            out[value_length] = 0;
             return true;
         }
-        if (quote && p < end) ++p;
     }
     return false;
 }
@@ -525,37 +545,46 @@ static CURLcode transfer_file(const char *url, Transfer *transfer)
 static void load_catalog(const char *source)
 {
     bool local = local_catalog_mode;
-    char local_path[160];
-    const char *path = DATA "/catalog.tmp";
     if (local) {
-        if (snprintf(local_path, sizeof local_path, DATA "/%s",
-                     local_catalogs[local_catalog_index].file) >= (int)sizeof local_path) {
-            snprintf(status, sizeof status, "Caminho da lista local muito longo.");
+        Item *replacement = calloc(MAX_ITEMS, sizeof *replacement);
+        size_t valid_count = 0, failed_pages = 0;
+        memset(local_hash_slots, 0, sizeof local_hash_slots);
+        if (!replacement) {
+            snprintf(status, sizeof status, "Sem memória para juntar o catálogo.");
             return;
         }
-        path = local_path;
+        for (size_t i = 0; i < local_catalog_count; ++i) {
+            char page[160];
+            int length = snprintf(page, sizeof page, DATA "/%s", local_catalogs[i].file);
+            if (length < 0 || (size_t)length >= sizeof page ||
+                !append_local_page(page, replacement, &valid_count))
+                ++failed_pages;
+        }
+        if (!valid_count) {
+            free(replacement);
+            snprintf(status, sizeof status, "Nenhuma lista local pôde ser carregada.");
+            return;
+        }
+        free(items);
+        items = replacement;
+        count = valid_count;
+        snprintf(status, sizeof status, failed_pages ?
+                 "Catálogo parcial: %zu jogos; %zu lista(s) falharam." :
+                 "Catálogo único: %zu jogos de %zu listas.",
+                 valid_count, failed_pages ? failed_pages : local_catalog_count);
+        return;
     }
-    FILE *file = fopen(path, local ? "rb" : "w+b");
+    const char *path = DATA "/catalog.tmp";
+    FILE *file = fopen(path, "w+b");
     if (!file) {
-        snprintf(status, sizeof status, "%s", local ? "Arquivo da lista local não encontrado." :
-                 "Nao foi possivel abrir o arquivo temporario.");
+        snprintf(status, sizeof status, "Nao foi possivel abrir o arquivo temporario.");
         return;
     }
     CURLcode result = CURLE_OK;
     size_t length = 0;
-    if (local) {
-        struct stat info;
-        if (fstat(fileno(file), &info) || info.st_size <= 0 || info.st_size > CATALOG_LIMIT) {
-            fclose(file);
-            snprintf(status, sizeof status, "Lista local inválida ou acima de 1 MiB.");
-            return;
-        }
-        length = (size_t)info.st_size;
-    } else {
-        Transfer transfer = {.file = file, .remaining = CATALOG_LIMIT};
-        result = transfer_file(source, &transfer);
-        length = CATALOG_LIMIT - transfer.remaining;
-    }
+    Transfer transfer = {.file = file, .remaining = CATALOG_LIMIT};
+    result = transfer_file(source, &transfer);
+    length = CATALOG_LIMIT - transfer.remaining;
     char *json = result == CURLE_OK ? malloc(length + 1) : NULL;
     Item *replacement = NULL;
     size_t valid_count = 0;
@@ -587,8 +616,7 @@ static void load_catalog(const char *source)
         free(items);
         items = replacement;
         count = valid_count;
-        snprintf(status, sizeof status, local ? "%zu arquivos locais carregados e verificados." :
-                 "%zu arquivos com checksum válido.", count);
+        snprintf(status, sizeof status, "%zu arquivos com checksum válido.", count);
     } else if (result != CURLE_OK) {
         snprintf(status, sizeof status, "Catalogo: %s.", curl_easy_strerror(result));
     } else {
@@ -665,7 +693,8 @@ static bool download(const Item *item)
         if (transfer.html) {
             char confirmed[URL_CAP];
             if (!google_confirmation_url(item->url, confirmed)) {
-                snprintf(status, sizeof status, "O servidor pediu confirmação e não foi possível validá-la.");
+                snprintf(status, sizeof status,
+                         "Google Drive não aceitou o link. Compartilhe como 'qualquer pessoa com o link'; não precisa de senha no Xfoil.");
                 return false;
             }
             file = fopen(partial, offset ? "ab" : "wb");
@@ -697,7 +726,6 @@ static bool download(const Item *item)
     } else if (rename(partial, final)) {
         snprintf(status, sizeof status, "Arquivo conferido. Falha ao renomear o parcial.");
     } else {
-        mark_for_expiry(item, final);
         snprintf(status, sizeof status, "Arquivo baixado e verificado em downloads/.");
         return true;
     }
@@ -733,7 +761,15 @@ static bool open_dbi(const Item *item)
                 fread(magic, 1, sizeof magic, file) == sizeof magic &&
                 !memcmp(magic, "NRO0", sizeof magic);
         fclose(file);
-        if (valid && R_SUCCEEDED(envSetNextLoad(locations[i], locations[i]))) return true;
+        if (valid) {
+            bool cleanup_scheduled = mark_for_cleanup(item, path);
+            if (R_SUCCEEDED(envSetNextLoad(locations[i], locations[i]))) {
+                if (!cleanup_scheduled)
+                    snprintf(status, sizeof status, "DBI aberto; limpeza automática não pôde ser agendada.");
+                return true;
+            }
+            if (cleanup_scheduled) remove(CLEANUP_PENDING);
+        }
     }
     snprintf(status, sizeof status, "DBI indisponivel. Arquivo salvo em switch/xfoil/downloads.");
     return false;
@@ -764,6 +800,29 @@ static bool contains(const char *text, const char *query)
     return false;
 }
 
+static u64 repeated_vertical(u64 pressed, u64 held)
+{
+    const u64 directions = HidNpadButton_AnyDown | HidNpadButton_AnyUp;
+    u64 direction = pressed & directions;
+    if (direction) {
+        navigation_button = (direction & HidNpadButton_AnyDown) ?
+                            HidNpadButton_AnyDown : HidNpadButton_AnyUp;
+        navigation_frames = 0;
+        return navigation_button;
+    }
+    direction = held & directions;
+    direction = (direction & HidNpadButton_AnyDown) ? HidNpadButton_AnyDown :
+                (direction & HidNpadButton_AnyUp) ? HidNpadButton_AnyUp : 0;
+    if (!direction || direction != navigation_button) {
+        navigation_button = direction;
+        navigation_frames = 0;
+        return 0;
+    }
+    if (++navigation_frames >= 16 && (navigation_frames - 16) % 5 == 0)
+        return direction;
+    return 0;
+}
+
 int main(void)
 {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -777,11 +836,7 @@ int main(void)
     if (R_FAILED(screen)) return 1;
     mkdir(DATA, 0777);
     mkdir(DOWNLOADS, 0777);
-    mkdir(RETENTION, 0777);
-    struct stat expiry_setting;
-    expire_downloads = !stat(EXPIRY_SETTING, &expiry_setting) && S_ISREG(expiry_setting.st_mode);
-    unsigned expired = clear_expired();
-    if (expired) snprintf(status, sizeof status, "%u downloads expirados removidos.", expired);
+    clear_pending_download();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         draw_task("Falha ao inicializar HTTPS", "+  Sair", -1);
         while (appletMainLoop()) {
@@ -823,6 +878,12 @@ int main(void)
         }
         padUpdate(&pad);
         u64 buttons = padGetButtonsDown(&pad);
+        if (!confirm)
+            buttons |= repeated_vertical(buttons, padGetButtons(&pad));
+        else {
+            navigation_button = 0;
+            navigation_frames = 0;
+        }
         if (buttons & HidNpadButton_Plus) break;
         if ((buttons & HidNpadButton_B) && confirm) {
             confirm = false;
@@ -838,19 +899,24 @@ int main(void)
                 ready = download(item) && title_package(item->file);
             }
         } else if (!confirm) {
-            if (buttons & HidNpadButton_ZR) toggle_expiry();
             if (buttons & HidNpadButton_R) {
-                if (local_catalog_mode)
-                    local_catalog_index = (local_catalog_index + 1) % local_catalog_count;
-                else
-                    server = (server + 1) % 4;
+                if (local_catalog_mode) {
+                    local_catalog_mode = false;
+                    server = 0;
+                } else if (server < 3) {
+                    ++server;
+                } else if (local_catalog_count) {
+                    local_catalog_mode = true;
+                } else {
+                    server = 0;
+                }
                 free(items);
                 items = NULL;
                 count = 0;
                 refresh_matches = true;
                 filter[0] = 0;
                 snprintf(status, sizeof status, "%s", local_catalog_mode ?
-                         "Pressione Y para carregar esta lista local." :
+                         "Pressione Y para carregar todas as listas juntas." :
                          "Pressione Y para carregar este catálogo.");
             }
             if ((buttons & HidNpadButton_AnyDown) && selected + 1 < matches) ++selected;

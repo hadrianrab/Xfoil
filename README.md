@@ -1,13 +1,14 @@
-# Xfoil 0.4.0
+# Xfoil 0.5.0
 
 Homebrew para Nintendo Switch com interface escura e destaque amarelo.
 O catálogo pode vir de uma URL HTTPS ou de listas locais paginadas.
 
 Extraia a pasta `switch` do ZIP na raiz do microSD e abra Xfoil pelo
-Homebrew Menu. Para listas locais, coloque `catalogo-index.json` e os
+Homebrew Menu. Para o catálogo local, coloque `catalogo-index.json` e os
 arquivos JSON referenciados no índice em `switch/xfoil/`. Pressione Y
-para carregar a lista atual e R para alternar entre listas. Use L para
-buscar e A para ver os detalhes do arquivo.
+para juntar todas as listas em uma só; a busca L consulta todos os jogos.
+R alterna entre o catálogo local unificado e os servidores configurados.
+Segure para cima ou para baixo para percorrer os resultados continuamente.
 
 O índice local usa o formato `{"catalogs":[{"title":"Lista 1",
 "file":"lista-local-001.json"}]}`. Cada lista contém um array `files`.
@@ -18,11 +19,15 @@ precisam usar HTTPS.
 Na tela de detalhes, A baixa e confere o tamanho e o checksum; B cancela
 e guarda o parcial. O download pode ser retomado quando o servidor aceita
 HTTP Range. Os arquivos completos ficam em `switch/xfoil/downloads`.
+Links do Google Drive precisam estar compartilhados para qualquer pessoa
+com o link. A confirmação de download de arquivos grandes é tratada pelo
+Xfoil e não usa uma senha configurada no aplicativo.
 
 Em um NSP ou XCI conferido, A abre o DBI se ele estiver no cartão e o
 Homebrew Menu aceitar o encaminhamento. No DBI, use Browse SD Card e
 navegue até `switch/xfoil/downloads` para selecionar e confirmar a
 instalação. O Xfoil encaminha ao DBI; a seleção final continua no DBI.
 
-ZR alterna a expiração em 8 horas. Ela vem desligada e só afeta novos
-NSP/XCI. A limpeza ocorre ao reabrir o Xfoil com a opção ativa.
+Depois de encaminhar um NSP ou XCI ao DBI, o Xfoil agenda a limpeza daquele
+arquivo. Ao abrir o Xfoil novamente, ele remove o download após conferir
+que o arquivo ainda é o mesmo que foi encaminhado.
