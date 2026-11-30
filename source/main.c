@@ -29,6 +29,7 @@
 
 typedef struct {
     char title[97], game[97], requirement[97], file[97], url[URL_CAP], hash[65];
+    char install_group[65], install_role[12];
     curl_off_t size;
     bool md5;
 } Item;
@@ -62,6 +63,9 @@ static bool local_catalog_mode;
 static u64 navigation_button;
 static unsigned navigation_frames;
 static size_t local_hash_slots[HASH_SLOTS];
+static bool find_download_pair(const Item *item, const Item **base, const Item **update);
+static bool extract_title_id(const Item *item, char output[17]);
+static const char *inferred_role(const Item *item);
 
 #include "hud.inc"
 
@@ -104,16 +108,28 @@ static bool title_package(const char *file)
     return ext && (!strcasecmp(ext, ".nsp") || !strcasecmp(ext, ".xci"));
 }
 
-static bool mark_for_cleanup(const Item *item, const char *path)
+static bool mark_for_cleanup(const Item *item, const Item *paired)
 {
-    struct stat info;
-    if (!title_package(item->file) ||
-        stat(path, &info) || !S_ISREG(info.st_mode))
+    const Item *candidates[2] = { item, paired };
+    if (!item || !title_package(item->file))
         return false;
     FILE *marker = fopen(CLEANUP_PENDING, "wb");
     if (!marker) return false;
-    bool ok = fprintf(marker, "%s\n%lld %lld\n", item->file,
-                      (long long)info.st_size, (long long)info.st_mtime) > 0;
+    bool ok = true;
+    for (size_t i = 0; ok && i < 2 && candidates[i]; ++i) {
+        const Item *candidate = candidates[i];
+        if (i && !strcmp(candidate->file, item->file)) continue;
+        char path[256];
+        struct stat info;
+        int n = snprintf(path, sizeof path, DOWNLOADS "/%s", candidate->file);
+        if (!title_package(candidate->file) || n < 0 || n >= (int)sizeof path ||
+            stat(path, &info) || !S_ISREG(info.st_mode)) {
+            ok = false;
+            break;
+        }
+        ok = fprintf(marker, "%s\n%lld %lld\n", candidate->file,
+                     (long long)info.st_size, (long long)info.st_mtime) > 0;
+    }
     if (fclose(marker) || !ok) {
         remove(CLEANUP_PENDING);
         return false;
@@ -125,26 +141,41 @@ static void clear_pending_download(void)
 {
     FILE *marker = fopen(CLEANUP_PENDING, "rb");
     if (!marker) return;
-    char name[98], path[256];
-    long long size, mtime;
-    bool valid = fgets(name, sizeof name, marker) && strchr(name, '\n') &&
-                 fscanf(marker, "%lld %lld", &size, &mtime) == 2;
-    fclose(marker);
-    name[strcspn(name, "\r\n")] = 0;
-    if (!valid || size < 1 || !safe_file(name) || !title_package(name)) {
-        remove(CLEANUP_PENDING);
-        return;
+    char name[98], metadata[96], path[256];
+    bool valid = true, removed = false, found = false;
+    while (valid && fgets(name, sizeof name, marker)) {
+        found = true;
+        if (!strchr(name, '\n') || !fgets(metadata, sizeof metadata, marker)) {
+            valid = false;
+            break;
+        }
+        name[strcspn(name, "\r\n")] = 0;
+        long long size, mtime;
+        if (sscanf(metadata, "%lld %lld", &size, &mtime) != 2 || size < 1 ||
+            !safe_file(name) || !title_package(name)) {
+            valid = false;
+            break;
+        }
+        int n = snprintf(path, sizeof path, DOWNLOADS "/%s", name);
+        if (n < 0 || n >= (int)sizeof path) {
+            valid = false;
+            break;
+        }
+        struct stat info;
+        int result = stat(path, &info);
+        if (!result && S_ISREG(info.st_mode) && info.st_size == size &&
+            info.st_mtime == mtime && !remove(path))
+            removed = true;
+        else if (!result || errno != ENOENT)
+            valid = false;
     }
-    snprintf(path, sizeof path, DOWNLOADS "/%s", name);
-    struct stat info;
-    int file_status = stat(path, &info);
-    if (!file_status && S_ISREG(info.st_mode) &&
-        info.st_size == size && info.st_mtime == mtime && !remove(path))
-        snprintf(status, sizeof status, "Download removido após retorno do DBI: %.88s", name);
-    else if (file_status && errno == ENOENT)
-        snprintf(status, sizeof status, "Instalação pelo DBI concluída; o arquivo já não estava no microSD.");
+    fclose(marker);
+    if (!valid || !found)
+        snprintf(status, sizeof status, "Limpeza após DBI incompleta; confira os arquivos em downloads/.");
+    else if (removed)
+        snprintf(status, sizeof status, "Arquivos usados pelo DBI removidos após o retorno ao Xfoil.");
     else
-        snprintf(status, sizeof status, "Download mantido porque não foi possível confirmar o mesmo arquivo.");
+        snprintf(status, sizeof status, "Os arquivos usados pelo DBI já não estavam no microSD.");
     remove(CLEANUP_PENDING);
 }
 
@@ -197,10 +228,16 @@ static bool read_item(Item *item, const cJSON *object)
         !copy_field(item->title, sizeof item->title, object, "title", true) ||
         !copy_field(item->game, sizeof item->game, object, "game", false) ||
         !copy_field(item->requirement, sizeof item->requirement, object, "game_requirement", false) ||
+        !copy_field(item->install_group, sizeof item->install_group, object, "install_group", false) ||
+        !copy_field(item->install_role, sizeof item->install_role, object, "install_role", false) ||
         !copy_field(item->file, sizeof item->file, object, "file", true) ||
         !copy_field(item->url, sizeof item->url, object, "url", true) ||
         !https_url(item->url) || !safe_file(item->file) ||
         (cJSON_IsString(sha256) == cJSON_IsString(md5)))
+        return false;
+    if ((item->install_group[0] &&
+         (strcmp(item->install_role, "base") && strcmp(item->install_role, "update"))) ||
+        (!item->install_group[0] && item->install_role[0]))
         return false;
     item->md5 = cJSON_IsString(md5);
     const char *digest = item->md5 ? md5->valuestring : sha256->valuestring;
@@ -821,6 +858,91 @@ static bool download(const Item *item)
     return false;
 }
 
+static bool contains_text_ci(const char *text, const char *needle)
+{
+    size_t length = strlen(needle);
+    for (; *text; ++text) {
+        size_t i = 0;
+        while (i < length && text[i] &&
+               tolower((unsigned char)text[i]) == tolower((unsigned char)needle[i])) ++i;
+        if (i == length) return true;
+    }
+    return false;
+}
+
+static bool find_title_id_in(const char *text, char output[17])
+{
+    for (size_t i = 0; text[i]; ++i) {
+        if (i && isxdigit((unsigned char)text[i - 1])) continue;
+        size_t j = 0;
+        while (j < 16 && isxdigit((unsigned char)text[i + j])) ++j;
+        if (j == 16 && !isxdigit((unsigned char)text[i + j])) {
+            for (j = 0; j < 16; ++j) output[j] = (char)toupper((unsigned char)text[i + j]);
+            output[16] = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool extract_title_id(const Item *item, char output[17])
+{
+    return find_title_id_in(item->title, output) || find_title_id_in(item->game, output) ||
+           find_title_id_in(item->file, output);
+}
+
+static const char *inferred_role(const Item *item)
+{
+    if (contains_text_ci(item->title, "update") || contains_text_ci(item->file, "update"))
+        return "update";
+    if (contains_text_ci(item->title, "base") || contains_text_ci(item->file, "base") ||
+        contains_text_ci(item->title, "v0") || contains_text_ci(item->file, "v0"))
+        return "base";
+    return NULL;
+}
+
+static bool find_download_pair(const Item *item, const Item **base, const Item **update)
+{
+    *base = NULL;
+    *update = NULL;
+    if (!item) return false;
+    char title_id[17] = {0};
+    bool explicit_group = item->install_group[0] && item->install_role[0];
+    if (!explicit_group && !extract_title_id(item, title_id)) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const Item *candidate = &items[i];
+        if (explicit_group) {
+            if (strcmp(candidate->install_group, item->install_group)) continue;
+        } else {
+            if (candidate->install_group[0]) continue;
+            char candidate_id[17] = {0};
+            if (!extract_title_id(candidate, candidate_id) || strcmp(candidate_id, title_id)) continue;
+        }
+        const char *role = candidate->install_role[0] ? candidate->install_role : inferred_role(candidate);
+        if (!role) continue;
+        if (!strcmp(role, "base")) {
+            if (*base) return false;
+            *base = candidate;
+        } else if (!strcmp(role, "update")) {
+            if (*update) return false;
+            *update = candidate;
+        }
+    }
+    return *base && *update && *base != *update &&
+           title_package((*base)->file) && title_package((*update)->file);
+}
+
+static bool download_selected(const Item *item)
+{
+    const Item *base, *update;
+    if (!find_download_pair(item, &base, &update))
+        return download(item);
+    draw_task("Download em sequência", "Base v0 primeiro; depois, o update.", -1);
+    if (!download(base)) return false;
+    snprintf(status, sizeof status, "Base v0 conferida; iniciando o update.");
+    return download(update);
+}
+
 static bool open_dbi(const Item *item)
 {
     char path[256];
@@ -851,7 +973,10 @@ static bool open_dbi(const Item *item)
                 !memcmp(magic, "NRO0", sizeof magic);
         fclose(file);
         if (valid) {
-            bool cleanup_scheduled = mark_for_cleanup(item, path);
+            const Item *base, *update;
+            bool paired = find_download_pair(item, &base, &update);
+            const Item *other = paired ? (item == base ? update : base) : NULL;
+            bool cleanup_scheduled = mark_for_cleanup(item, other);
             if (R_SUCCEEDED(envSetNextLoad(locations[i], locations[i]))) {
                 if (!cleanup_scheduled)
                     snprintf(status, sizeof status, "DBI aberto; limpeza automática não pôde ser agendada.");
@@ -986,7 +1111,7 @@ int main(void)
             if (ready) {
                 if (open_dbi(item)) break;
             } else {
-                ready = download(item) && title_package(item->file);
+                ready = download_selected(item) && title_package(item->file);
             }
         } else if (!confirm) {
             if (buttons & HidNpadButton_R) {

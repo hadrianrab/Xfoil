@@ -22,3 +22,9 @@ para confirmar a instalação.
 Após encaminhar um NSP ou XCI ao DBI, o Xfoil agenda a limpeza do arquivo.
 Quando o Xfoil for aberto novamente, ele remove o download se confirmar
 que o arquivo continua sendo o mesmo que foi encaminhado.
+
+Quando o catálogo contém a base v0 e o update do mesmo Title ID, marcados
+com `install_group`/`install_role` ou claramente identificados nos nomes,
+o Xfoil baixa a base e depois o update, conferindo cada arquivo. Para o
+Zelda BOTW, a lista local atual contém somente o NSP `UPDATE 1.6`; ela não
+contém a base v0.

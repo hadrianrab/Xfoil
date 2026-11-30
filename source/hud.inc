@@ -226,6 +226,8 @@ static void human_size(char *output, size_t capacity, double bytes, bool per_sec
 
 static void draw_details(Surface s, const Item *item, bool ready)
 {
+    const Item *base, *update;
+    bool paired = find_download_pair(item, &base, &update);
     box(s, 112, 129, 1056, 461, edge, shelf);
     fill(s, 149, 165, 45, 3, gold);
     text(s, 149, 191, 971, SUBTITLE, bright, item->title);
@@ -234,13 +236,26 @@ static void draw_details(Surface s, const Item *item, bool ready)
     text(s, 149, 330, 970, SMALL, quiet, "Versão do jogo");
     paragraph(s, 149, 358, 970, LABEL, soft_gold, item->requirement[0] ? item->requirement : "Não informada", 2);
     char size[48];
-    human_size(size, sizeof size, (double)item->size, false);
-    text(s, 149, 423, 500, SMALL, quiet, "Tamanho do arquivo");
-    text(s, 149, 444, 810, BODY, bright, item->file);
-    right_text(s, 1120, 423, 200, BODY, gold, size);
+    if (paired) {
+        human_size(size, sizeof size, (double)(base->size + update->size), false);
+        text(s, 149, 423, 620, SMALL, quiet, "Download sequencial: Base v0 + Update");
+        right_text(s, 1120, 423, 200, BODY, gold, size);
+        text(s, 149, 444, 970, SMALL, bright, base->file);
+        text(s, 149, 466, 970, SMALL, bright, update->file);
+    } else {
+        human_size(size, sizeof size, (double)item->size, false);
+        text(s, 149, 423, 500, SMALL, quiet, "Tamanho do arquivo");
+        text(s, 149, 444, 810, BODY, bright, item->file);
+        right_text(s, 1120, 423, 200, BODY, gold, size);
+    }
     if (ready) {
-        text(s, 149, 499, 970, BODY, bright, "No DBI, navegue pelo microSD até a pasta abaixo.");
+        text(s, 149, 499, 970, BODY, bright,
+             paired ? "Base v0 e update conferidos; abra o DBI pela pasta abaixo." :
+                      "No DBI, navegue pelo microSD até a pasta abaixo.");
         text(s, 149, 534, 970, BODY, gold, "switch/xfoil/downloads/");
+    } else if (!paired && inferred_role(item) && !strcmp(inferred_role(item), "update")) {
+        text(s, 149, 510, 970, BODY, soft_gold,
+             "A fonte não lista a base v0; este arquivo contém só o update.");
     }
 }
 
@@ -292,8 +307,11 @@ static void draw_hud(size_t server, size_t selected, const size_t *visible, size
     Surface s = begin_hud(confirm ? "Detalhes do arquivo" : "Catálogo");
     int x = 42;
     if (confirm && matches) {
-        draw_details(s, &items[visible[selected]], ready);
-        key_hint(s, &x, "A", ready ? "Abrir DBI" : "Baixar e verificar", true);
+        const Item *item = &items[visible[selected]];
+        const Item *base, *update;
+        bool paired = find_download_pair(item, &base, &update);
+        draw_details(s, item, ready);
+        key_hint(s, &x, "A", ready ? "Abrir DBI" : paired ? "Baixar Base + Update" : "Baixar e verificar", true);
         key_hint(s, &x, "B", "Voltar", false);
     } else {
         draw_catalog(s, server, selected, visible, matches);
