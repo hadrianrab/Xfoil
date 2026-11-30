@@ -1,4 +1,4 @@
-Xfoil 0.5.0 — Nintendo Switch
+Xfoil 0.5.1 — Nintendo Switch
 
 Extraia a pasta switch do ZIP na raiz do microSD. Para usar o catálogo
 local, coloque catalogo-index.json e todos os arquivos JSON indicados por
@@ -11,7 +11,7 @@ um checksum: sha256 ou md5. game e game_requirement são opcionais. URLs
 de download e catálogos remotos precisam usar HTTPS.
 
 Na tela de detalhes, A baixa e verifica o arquivo. B cancela e preserva
-o parcial. Links do Google Drive devem estar compartilhados com qualquer
+o parcial por até 24 horas; depois, ele é removido na próxima abertura do app.\nO prazo usa a data do arquivo no microSD e persiste após atualizações. Links\ndo Google Drive devem estar compartilhados com qualquer
 pessoa que tenha o link; a confirmação para arquivos grandes é automática
 e não exige senha no Xfoil. Ao concluir um NSP ou XCI, A encaminha ao DBI. No DBI, abra
 Browse SD Card, entre em switch/xfoil/downloads e selecione o pacote

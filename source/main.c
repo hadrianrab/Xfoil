@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <curl/curl.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -7,12 +8,13 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <switch.h>
 #include "cJSON.h"
 #include "md5.h"
 
 #define DATA "sdmc:/switch/xfoil"
-#define APP_VERSION "0.5.0"
+#define APP_VERSION "0.5.1"
 #define DOWNLOADS DATA "/downloads"
 #define CLEANUP_PENDING DATA "/limpar-apos-dbi.txt"
 #define URL_CAP 1024
@@ -22,6 +24,7 @@
 #define LOCAL_INDEX_LIMIT (64 * 1024)
 #define CATALOG_LIMIT (1024 * 1024)
 #define FILE_LIMIT 9007199254740991LL
+#define PARTIAL_TTL_SECONDS (24 * 60 * 60)
 
 typedef struct {
     char title[97], game[97], requirement[97], file[97], url[URL_CAP], hash[65];
@@ -138,6 +141,43 @@ static void clear_pending_download(void)
     else
         snprintf(status, sizeof status, "Download mantido porque não foi possível confirmar o mesmo arquivo.");
     remove(CLEANUP_PENDING);
+}
+
+static bool is_download_partial(const char *name)
+{
+    size_t length = strlen(name);
+    if (length == 64 + 7 && !strncmp(name, "sha256-", 7) &&
+        !strcmp(name + length - 5, ".part")) {
+        for (size_t i = 7; i < length - 5; ++i)
+            if (!isxdigit((unsigned char)name[i])) return false;
+        return true;
+    }
+    if (length == 32 + 4 + 5 && !strncmp(name, "md5-", 4) &&
+        !strcmp(name + length - 5, ".part")) {
+        for (size_t i = 4; i < length - 5; ++i)
+            if (!isxdigit((unsigned char)name[i])) return false;
+        return true;
+    }
+    return false;
+}
+
+static void clear_expired_partials(void)
+{
+    time_t now = time(NULL);
+    if (now < 1577836800) return; /* Do not expire files if the console clock is unset. */
+    DIR *directory = opendir(DOWNLOADS);
+    if (!directory) return;
+    for (struct dirent *entry; (entry = readdir(directory));) {
+        if (!is_download_partial(entry->d_name)) continue;
+        char path[512];
+        int n = snprintf(path, sizeof path, DOWNLOADS "/%s", entry->d_name);
+        if (n < 0 || n >= (int)sizeof path) continue;
+        struct stat info;
+        if (stat(path, &info) == 0 && S_ISREG(info.st_mode) &&
+            info.st_mtime <= now && now - info.st_mtime >= PARTIAL_TTL_SECONDS)
+            remove(path);
+    }
+    closedir(directory);
 }
 
 static bool read_item(Item *item, const cJSON *object)
@@ -837,6 +877,7 @@ int main(void)
     mkdir(DATA, 0777);
     mkdir(DOWNLOADS, 0777);
     clear_pending_download();
+    clear_expired_partials();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         draw_task("Falha ao inicializar HTTPS", "+  Sair", -1);
         while (appletMainLoop()) {

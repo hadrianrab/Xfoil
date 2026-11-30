@@ -1,4 +1,4 @@
-# Xfoil 0.5.0
+# Xfoil 0.5.1
 
 Homebrew para Nintendo Switch com interface escura e destaque amarelo.
 O catálogo pode vir de uma URL HTTPS ou de listas locais paginadas.
@@ -18,7 +18,7 @@ precisam usar HTTPS.
 
 Na tela de detalhes, A baixa e confere o tamanho e o checksum; B cancela
 e guarda o parcial. O download pode ser retomado quando o servidor aceita
-HTTP Range. Os arquivos completos ficam em `switch/xfoil/downloads`.
+HTTP Range. Os arquivos completos ficam em `switch/xfoil/downloads`. Parciais\nsem atividade são removidos após 24 horas na próxima abertura do app. O prazo\nusa o horário do arquivo no microSD e continua valendo após atualizar o Xfoil.
 Links do Google Drive precisam estar compartilhados para qualquer pessoa
 com o link. A confirmação de download de arquivos grandes é tratada pelo
 Xfoil e não usa uma senha configurada no aplicativo.
