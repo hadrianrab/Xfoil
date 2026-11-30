@@ -25,6 +25,7 @@
 #define CATALOG_LIMIT (1024 * 1024)
 #define FILE_LIMIT 9007199254740991LL
 #define PARTIAL_TTL_SECONDS (24 * 60 * 60)
+#define DOWNLOAD_BUFFER_SIZE (256 * 1024)
 
 typedef struct {
     char title[97], game[97], requirement[97], file[97], url[URL_CAP], hash[65];
@@ -611,6 +612,7 @@ static CURLcode transfer_file(const char *url, Transfer *transfer)
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 25L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, transfer->total ? 1800L : 35L);
+        curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, (long)DOWNLOAD_BUFFER_SIZE);
         curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, transfer->offset);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, transfer);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_data);
@@ -769,6 +771,7 @@ static bool download(const Item *item)
             snprintf(status, sizeof status, "Nao foi possivel gravar no microSD.");
             return false;
         }
+        setvbuf(file, NULL, _IOFBF, DOWNLOAD_BUFFER_SIZE);
         Transfer transfer = {.file = file, .remaining = item->size - offset,
                              .offset = offset, .total = item->size,
                              .last_sample_bytes = offset};
@@ -786,6 +789,7 @@ static bool download(const Item *item)
                 snprintf(status, sizeof status, "Nao foi possivel continuar a gravacao no microSD.");
                 return false;
             }
+            setvbuf(file, NULL, _IOFBF, DOWNLOAD_BUFFER_SIZE);
             transfer = (Transfer){.file = file, .remaining = item->size - offset,
                                   .offset = offset, .total = item->size,
                                   .last_sample_bytes = offset};
