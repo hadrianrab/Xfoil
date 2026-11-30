@@ -146,7 +146,7 @@ static void clear_pending_download(void)
 static bool is_download_partial(const char *name)
 {
     size_t length = strlen(name);
-    if (length == 64 + 7 && !strncmp(name, "sha256-", 7) &&
+    if (length == 64 + 7 + 5 && !strncmp(name, "sha256-", 7) &&
         !strcmp(name + length - 5, ".part")) {
         for (size_t i = 7; i < length - 5; ++i)
             if (!isxdigit((unsigned char)name[i])) return false;
