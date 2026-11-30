@@ -1,0 +1,17 @@
+Xfoil 0.4.0 — Nintendo Switch
+
+Extraia a pasta switch do ZIP na raiz do microSD. Para usar um catálogo
+local paginado, coloque catalogo-index.json e os arquivos JSON indicados
+por ele em switch/xfoil/. Pressione Y para carregar e R para alternar
+listas. L abre a busca; A mostra os detalhes.
+
+Cada lista contém um array files com title, file, url, size e exatamente
+um checksum: sha256 ou md5. game e game_requirement são opcionais. URLs
+de download e catálogos remotos precisam usar HTTPS.
+
+Na tela de detalhes, A baixa e verifica o arquivo. B cancela e preserva
+o parcial. Ao concluir um NSP ou XCI, A encaminha ao DBI. No DBI, abra
+Browse SD Card, entre em switch/xfoil/downloads e selecione o pacote
+para confirmar a instalação.
+
+ZR alterna a expiração de 8 horas para novos NSP/XCI. Ela começa desligada.

@@ -11,7 +11,7 @@ VERSION := $(shell sed -n 's/^\#define APP_VERSION "\(.*\)"/\1/p' source/main.c)
 .PHONY: all
 all: xfoil.nro
 
-xfoil.elf: source/main.c vendor/cjson/cJSON.c source/hud.inc source/ui_assets.inc
+xfoil.elf: source/main.c vendor/cjson/cJSON.c source/hud.inc source/ui_assets.inc source/md5.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -specs=$(DEVKITPRO)/libnx/switch.specs $(filter %.c,$^) -L$(PORTLIBS)/lib -L$(DEVKITPRO)/libnx/lib -lcurl -lz -lnx -lm -o $@
 
 xfoil.nacp: source/main.c

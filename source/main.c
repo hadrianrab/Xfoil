@@ -13,34 +13,49 @@
 #include <unistd.h>
 #include <switch.h>
 #include "cJSON.h"
+#include "md5.h"
 
 #define DATA "sdmc:/switch/xfoil"
-#define APP_VERSION "0.3.0"
+#define APP_VERSION "0.4.0"
 #define DOWNLOADS DATA "/downloads"
 #define RETENTION DATA "/retencao"
 #define EXPIRY_SETTING DATA "/expirar-8h"
 #define EXPIRY_SECONDS (8 * 60 * 60)
 #define URL_CAP 1024
-#define MAX_ITEMS 500
+#define MAX_ITEMS 450
+#define MAX_LOCAL_CATALOGS 128
+#define LOCAL_INDEX_LIMIT (64 * 1024)
 #define CATALOG_LIMIT (1024 * 1024)
-#define FILE_LIMIT 4294967295LL
+#define FILE_LIMIT 9007199254740991LL
 
 typedef struct {
     char title[97], game[97], requirement[97], file[97], url[URL_CAP], hash[65];
     curl_off_t size;
+    bool md5;
 } Item;
+
+typedef struct { char title[97], file[97]; } LocalCatalog;
 
 typedef struct {
     FILE *file;
     curl_off_t remaining, offset, total;
     int last_percent;
-    bool stopped;
+    bool stopped, html;
 } Transfer;
+
+typedef struct {
+    char *data;
+    size_t length, capacity;
+    bool overflow;
+} MemoryBuffer;
 
 static PadState pad;
 static Item *items;
 static size_t count;
 static char sources[4][URL_CAP], status[160], filter[97];
+static LocalCatalog local_catalogs[MAX_LOCAL_CATALOGS];
+static size_t local_catalog_count, local_catalog_index;
+static bool local_catalog_mode;
 static bool expire_downloads;
 
 #include "hud.inc"
@@ -120,10 +135,12 @@ static unsigned clear_expired(void)
     unsigned removed = 0;
     struct dirent *entry;
     while ((entry = readdir(directory))) {
-        if (strlen(entry->d_name) != 64 || strspn(entry->d_name, "0123456789abcdef") != 64)
+        size_t hash_length = strlen(entry->d_name);
+        if ((hash_length != 32 && hash_length != 64) ||
+            strspn(entry->d_name, "0123456789abcdef") != hash_length)
             continue;
         char marker[160], name[98], path[256];
-        snprintf(marker, sizeof marker, RETENTION "/%.64s", entry->d_name);
+        snprintf(marker, sizeof marker, RETENTION "/%s", entry->d_name);
         FILE *file = fopen(marker, "r");
         if (!file) continue;
         long long size, mtime, deadline;
@@ -165,6 +182,8 @@ static void toggle_expiry(void)
 static bool read_item(Item *item, const cJSON *object)
 {
     const cJSON *size = cJSON_GetObjectItemCaseSensitive(object, "size");
+    const cJSON *sha256 = cJSON_GetObjectItemCaseSensitive(object, "sha256");
+    const cJSON *md5 = cJSON_GetObjectItemCaseSensitive(object, "md5");
     if (!cJSON_IsNumber(size) || !(size->valuedouble >= 1 && size->valuedouble <= FILE_LIMIT))
         return false;
     item->size = (curl_off_t)size->valuedouble;
@@ -174,23 +193,277 @@ static bool read_item(Item *item, const cJSON *object)
         !copy_field(item->requirement, sizeof item->requirement, object, "game_requirement", false) ||
         !copy_field(item->file, sizeof item->file, object, "file", true) ||
         !copy_field(item->url, sizeof item->url, object, "url", true) ||
-        !copy_field(item->hash, sizeof item->hash, object, "sha256", true) ||
-        !https_url(item->url) || !safe_file(item->file) || strlen(item->hash) != 64)
+        !https_url(item->url) || !safe_file(item->file) ||
+        (cJSON_IsString(sha256) == cJSON_IsString(md5)))
         return false;
-    for (size_t i = 0; i < 64; ++i) {
+    item->md5 = cJSON_IsString(md5);
+    const char *digest = item->md5 ? md5->valuestring : sha256->valuestring;
+    size_t digest_length = item->md5 ? 32 : 64;
+    if (strlen(digest) != digest_length) return false;
+    memcpy(item->hash, digest, digest_length + 1);
+    for (size_t i = 0; i < digest_length; ++i) {
         if (!isxdigit((unsigned char)item->hash[i])) return false;
         item->hash[i] = (char)tolower((unsigned char)item->hash[i]);
     }
     return true;
 }
 
+static void load_local_index(void)
+{
+    const char *path = DATA "/catalogo-index.json";
+    FILE *file = fopen(path, "rb");
+    if (!file) return;
+    struct stat info;
+    if (fstat(fileno(file), &info) || info.st_size <= 0 || info.st_size > LOCAL_INDEX_LIMIT) {
+        fclose(file);
+        snprintf(status, sizeof status, "Índice local inválido ou muito grande.");
+        return;
+    }
+    size_t length = (size_t)info.st_size;
+    char *json = malloc(length + 1);
+    if (!json) {
+        fclose(file);
+        snprintf(status, sizeof status, "Sem memória para ler o índice local.");
+        return;
+    }
+    bool read_ok = fread(json, 1, length, file) == length && !ferror(file);
+    fclose(file);
+    if (!read_ok) {
+        free(json);
+        snprintf(status, sizeof status, "Não foi possível ler o índice local.");
+        return;
+    }
+    json[length] = 0;
+    cJSON *root = cJSON_ParseWithLengthOpts(json, length + 1, NULL, true);
+    free(json);
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(root, "catalogs");
+    const cJSON *entry;
+    if (!cJSON_IsArray(list)) {
+        cJSON_Delete(root);
+        snprintf(status, sizeof status, "Índice local sem listas de catálogo.");
+        return;
+    }
+    cJSON_ArrayForEach(entry, list) {
+        if (local_catalog_count == MAX_LOCAL_CATALOGS) break;
+        LocalCatalog *catalog = &local_catalogs[local_catalog_count];
+        if (!copy_field(catalog->title, sizeof catalog->title, entry, "title", true) ||
+            !copy_field(catalog->file, sizeof catalog->file, entry, "file", true) ||
+            !safe_file(catalog->file) || strlen(catalog->file) < 6 ||
+            strcmp(catalog->file + strlen(catalog->file) - 5, ".json"))
+            continue;
+        ++local_catalog_count;
+    }
+    cJSON_Delete(root);
+    local_catalog_mode = local_catalog_count > 0;
+    if (local_catalog_mode)
+        snprintf(status, sizeof status, "%zu listas locais disponíveis. Pressione Y para carregar.",
+                 local_catalog_count);
+}
+
+static bool looks_like_html(const char *data, size_t length)
+{
+    size_t i = 0;
+    while (i < length && (data[i] == ' ' || data[i] == '\r' || data[i] == '\n' || data[i] == '\t')) ++i;
+    static const char *const markers[] = {"<!doctype html", "<html", "<head"};
+    for (size_t m = 0; m < sizeof markers / sizeof markers[0]; ++m) {
+        size_t n = strlen(markers[m]);
+        size_t compared = length - i < n ? length - i : n;
+        size_t j = 0;
+        while (j < compared && tolower((unsigned char)data[i + j]) == markers[m][j]) ++j;
+        if (j == compared && compared > 0) return true;
+    }
+    return false;
+}
+
 static size_t write_data(char *data, size_t size, size_t count_bytes, void *opaque)
 {
     Transfer *transfer = opaque;
+    if (transfer->total && size && count_bytes <= SIZE_MAX / size &&
+        looks_like_html(data, size * count_bytes)) {
+        transfer->html = true;
+        return 0;
+    }
     if (!size || count_bytes > (uint64_t)transfer->remaining / size) return 0;
     size_t written = fwrite(data, 1, size * count_bytes, transfer->file);
     transfer->remaining -= written;
     return written;
+}
+
+static size_t memory_data(char *data, size_t size, size_t count_bytes, void *opaque)
+{
+    MemoryBuffer *buffer = opaque;
+    if (!size || count_bytes > SIZE_MAX / size) return 0;
+    size_t length = size * count_bytes;
+    if (length > 64 * 1024 - buffer->length) {
+        buffer->overflow = true;
+        return 0;
+    }
+    size_t needed = buffer->length + length + 1;
+    if (needed > buffer->capacity) {
+        size_t capacity = buffer->capacity ? buffer->capacity : 4096;
+        while (capacity < needed) capacity *= 2;
+        char *replacement = realloc(buffer->data, capacity);
+        if (!replacement) return 0;
+        buffer->data = replacement;
+        buffer->capacity = capacity;
+    }
+    memcpy(buffer->data + buffer->length, data, length);
+    buffer->length += length;
+    buffer->data[buffer->length] = 0;
+    return length;
+}
+
+static bool html_attribute(const char *tag, const char *end, const char *name,
+                           char *out, size_t capacity)
+{
+    const char *p = tag;
+    size_t wanted = strlen(name);
+    while (p < end) {
+        while (p < end && (*p == '<' || *p == '>' || isspace((unsigned char)*p) || *p == '/')) ++p;
+        const char *key = p;
+        while (p < end && (isalnum((unsigned char)*p) || *p == '-' || *p == '_')) ++p;
+        if (p == key) { ++p; continue; }
+        size_t key_length = (size_t)(p - key);
+        while (p < end && isspace((unsigned char)*p)) ++p;
+        if (p == end || *p != '=') {
+            while (p < end && !isspace((unsigned char)*p)) ++p;
+            continue;
+        }
+        ++p;
+        while (p < end && isspace((unsigned char)*p)) ++p;
+        if (p == end) break;
+        char quote = (*p == '"' || *p == '\'') ? *p++ : 0;
+        const char *value = p;
+        while (p < end && (quote ? *p != quote : !isspace((unsigned char)*p) && *p != '>')) ++p;
+        if (key_length == wanted && !strncasecmp(key, name, wanted)) {
+            size_t length = (size_t)(p - value);
+            if (!length || length >= capacity) return false;
+            memcpy(out, value, length);
+            out[length] = 0;
+            return true;
+        }
+        if (quote && p < end) ++p;
+    }
+    return false;
+}
+
+static char *find_case_insensitive(char *text, const char *needle)
+{
+    size_t length = strlen(needle);
+    if (!length) return text;
+    for (; *text; ++text)
+        if (!strncasecmp(text, needle, length)) return text;
+    return NULL;
+}
+
+static void decode_html_entities(char *value)
+{
+    const struct { const char *entity, *replacement; } entities[] = {
+        {"&amp;", "&"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&lt;", "<"}, {"&gt;", ">"}
+    };
+    for (size_t i = 0; i < sizeof entities / sizeof entities[0]; ++i) {
+        char *at;
+        while ((at = strstr(value, entities[i].entity))) {
+            size_t from = strlen(entities[i].entity), to = strlen(entities[i].replacement);
+            memmove(at + to, at + from, strlen(at + from) + 1);
+            memcpy(at, entities[i].replacement, to);
+        }
+    }
+}
+
+static bool google_https_url(const char *url)
+{
+    if (strncmp(url, "https://", 8)) return false;
+    const char *host = url + 8;
+    size_t length = strcspn(host, "/?#:");
+    if (!length || memchr(host, '@', length)) return false;
+    return (length >= 11 && !strncasecmp(host + length - 11, ".google.com", 11)) ||
+           (length == 10 && !strncasecmp(host, "google.com", 10));
+}
+
+static bool google_confirmation_url(const char *url, char output[URL_CAP])
+{
+    if (R_FAILED(socketInitializeDefault())) return false;
+    CURL *curl = curl_easy_init();
+    MemoryBuffer page = {0};
+    bool ok = false;
+    if (!curl) { socketExit(); return false; }
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, DATA "/cacert.pem");
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 35L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 Xfoil/" APP_VERSION);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, memory_data);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &page);
+    CURLcode result = curl_easy_perform(curl);
+    char *effective = NULL;
+    curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective);
+    if (result == CURLE_OK && !page.overflow && page.data && effective && google_https_url(effective)) {
+        char *form = page.data;
+        while ((form = find_case_insensitive(form, "<form"))) {
+            char *tag_end = strchr(form, '>');
+            if (!tag_end) break;
+            char action[URL_CAP], method[16];
+            bool has_action = html_attribute(form, tag_end + 1, "action", action, sizeof action);
+            bool has_method = html_attribute(form, tag_end + 1, "method", method, sizeof method);
+            if (has_action) decode_html_entities(action);
+            if (has_method) decode_html_entities(method);
+            char *form_end = find_case_insensitive(tag_end + 1, "</form>");
+            if (!form_end) form_end = page.data + page.length;
+            if (has_action && google_https_url(action) &&
+                (!has_method || !strcasecmp(method, "get"))) {
+                size_t used = (size_t)snprintf(output, URL_CAP, "%s", action);
+                bool has_query = strchr(output, '?') != NULL;
+                char *input = tag_end + 1;
+                while (input < form_end) {
+                    input = find_case_insensitive(input, "<input");
+                    if (!input || input >= form_end) break;
+                    char *input_end = strchr(input, '>');
+                    if (!input_end || input_end > form_end) break;
+                    char type[16], key[128], value[512];
+                    bool hidden = html_attribute(input, input_end + 1, "type", type, sizeof type) &&
+                                  !strcasecmp(type, "hidden");
+                    bool have_key = html_attribute(input, input_end + 1, "name", key, sizeof key);
+                    bool have_value = html_attribute(input, input_end + 1, "value", value, sizeof value);
+                    input = input_end + 1;
+                    if (!hidden || !have_key || !have_value || !key[0]) continue;
+                    decode_html_entities(key);
+                    decode_html_entities(value);
+                    char *escaped_key = curl_easy_escape(curl, key, 0);
+                    char *escaped_value = curl_easy_escape(curl, value, 0);
+                    if (!escaped_key || !escaped_value) {
+                        if (escaped_key) curl_free(escaped_key);
+                        if (escaped_value) curl_free(escaped_value);
+                        used = URL_CAP;
+                        break;
+                    }
+                    int written = snprintf(output + used, URL_CAP - used, "%c%s=%s",
+                                          has_query ? '&' : '?', escaped_key, escaped_value);
+                    curl_free(escaped_key);
+                    curl_free(escaped_value);
+                    if (written < 0 || (size_t)written >= URL_CAP - used) {
+                        used = URL_CAP;
+                        break;
+                    }
+                    used += (size_t)written;
+                    has_query = true;
+                }
+                if (used < URL_CAP && used > strlen(action) && google_https_url(output)) ok = true;
+                break;
+            }
+            form = form_end;
+        }
+    }
+    free(page.data);
+    curl_easy_cleanup(curl);
+    socketExit();
+    return ok;
 }
 
 static int progress(void *opaque, curl_off_t total, curl_off_t now,
@@ -251,15 +524,38 @@ static CURLcode transfer_file(const char *url, Transfer *transfer)
 
 static void load_catalog(const char *source)
 {
+    bool local = local_catalog_mode;
+    char local_path[160];
     const char *path = DATA "/catalog.tmp";
-    FILE *file = fopen(path, "w+b");
+    if (local) {
+        if (snprintf(local_path, sizeof local_path, DATA "/%s",
+                     local_catalogs[local_catalog_index].file) >= (int)sizeof local_path) {
+            snprintf(status, sizeof status, "Caminho da lista local muito longo.");
+            return;
+        }
+        path = local_path;
+    }
+    FILE *file = fopen(path, local ? "rb" : "w+b");
     if (!file) {
-        snprintf(status, sizeof status, "Nao foi possivel abrir o arquivo temporario.");
+        snprintf(status, sizeof status, "%s", local ? "Arquivo da lista local não encontrado." :
+                 "Nao foi possivel abrir o arquivo temporario.");
         return;
     }
-    Transfer transfer = {.file = file, .remaining = CATALOG_LIMIT};
-    CURLcode result = transfer_file(source, &transfer);
-    size_t length = CATALOG_LIMIT - transfer.remaining;
+    CURLcode result = CURLE_OK;
+    size_t length = 0;
+    if (local) {
+        struct stat info;
+        if (fstat(fileno(file), &info) || info.st_size <= 0 || info.st_size > CATALOG_LIMIT) {
+            fclose(file);
+            snprintf(status, sizeof status, "Lista local inválida ou acima de 1 MiB.");
+            return;
+        }
+        length = (size_t)info.st_size;
+    } else {
+        Transfer transfer = {.file = file, .remaining = CATALOG_LIMIT};
+        result = transfer_file(source, &transfer);
+        length = CATALOG_LIMIT - transfer.remaining;
+    }
     char *json = result == CURLE_OK ? malloc(length + 1) : NULL;
     Item *replacement = NULL;
     size_t valid_count = 0;
@@ -286,12 +582,13 @@ static void load_catalog(const char *source)
     }
     free(json);
     fclose(file);
-    remove(path);
+    if (!local) remove(path);
     if (valid_catalog) {
         free(items);
         items = replacement;
         count = valid_count;
-        snprintf(status, sizeof status, "%zu arquivos com tamanho e SHA-256 validos.", count);
+        snprintf(status, sizeof status, local ? "%zu arquivos locais carregados e verificados." :
+                 "%zu arquivos com checksum válido.", count);
     } else if (result != CURLE_OK) {
         snprintf(status, sizeof status, "Catalogo: %s.", curl_easy_strerror(result));
     } else {
@@ -307,17 +604,29 @@ static bool verify_file(const char *path, const Item *item)
     Sha256Context context;
     unsigned char digest[32], buffer[8192];
     char hex[65];
-    sha256ContextCreate(&context);
+    Md5Context md5_context;
+    if (item->md5) md5_init(&md5_context);
+    else sha256ContextCreate(&context);
     curl_off_t total = 0;
     size_t bytes;
     while ((bytes = fread(buffer, 1, sizeof buffer, file)) != 0) {
-        sha256ContextUpdate(&context, buffer, bytes);
+        if (item->md5) md5_update(&md5_context, buffer, bytes);
+        else sha256ContextUpdate(&context, buffer, bytes);
         total += bytes;
     }
     bool valid = !ferror(file) && total == item->size;
     fclose(file);
-    sha256ContextGetHash(&context, digest);
-    for (size_t i = 0; i < sizeof digest; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    if (item->md5) {
+        unsigned char md5_digest[16];
+        md5_final(&md5_context, md5_digest);
+        for (size_t i = 0; i < sizeof md5_digest; ++i)
+            snprintf(hex + i * 2, 3, "%02x", md5_digest[i]);
+        hex[32] = 0;
+    } else {
+        sha256ContextGetHash(&context, digest);
+        for (size_t i = 0; i < sizeof digest; ++i)
+            snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    }
     return valid && !strcmp(hex, item->hash);
 }
 
@@ -325,7 +634,8 @@ static bool download(const Item *item)
 {
     char final[256], partial[256];
     snprintf(final, sizeof final, DOWNLOADS "/%s", item->file);
-    snprintf(partial, sizeof partial, DOWNLOADS "/%s.part", item->hash);
+    snprintf(partial, sizeof partial, DOWNLOADS "/%s-%s.part",
+             item->md5 ? "md5" : "sha256", item->hash);
     struct stat info;
     if (!stat(final, &info)) {
         draw_task("Verificando arquivo", item->file, -1);
@@ -352,6 +662,22 @@ static bool download(const Item *item)
                              .offset = offset, .total = item->size, .last_percent = -1};
         CURLcode result = transfer_file(item->url, &transfer);
         if (fclose(file) && result == CURLE_OK) result = CURLE_WRITE_ERROR;
+        if (transfer.html) {
+            char confirmed[URL_CAP];
+            if (!google_confirmation_url(item->url, confirmed)) {
+                snprintf(status, sizeof status, "O servidor pediu confirmação e não foi possível validá-la.");
+                return false;
+            }
+            file = fopen(partial, offset ? "ab" : "wb");
+            if (!file) {
+                snprintf(status, sizeof status, "Nao foi possivel continuar a gravacao no microSD.");
+                return false;
+            }
+            transfer = (Transfer){.file = file, .remaining = item->size - offset,
+                                  .offset = offset, .total = item->size, .last_percent = -1};
+            result = transfer_file(confirmed, &transfer);
+            if (fclose(file) && result == CURLE_OK) result = CURLE_WRITE_ERROR;
+        }
         if (result != CURLE_OK || transfer.remaining) {
             if (result == CURLE_RANGE_ERROR) {
                 remove(partial);
@@ -364,10 +690,10 @@ static bool download(const Item *item)
             return false;
         }
     }
-    draw_task("Conferindo SHA-256", item->file, -1);
+    draw_task("Conferindo checksum", item->file, -1);
     if (!verify_file(partial, item)) {
         remove(partial);
-        snprintf(status, sizeof status, "SHA-256 ou tamanho divergente. Arquivo descartado.");
+        snprintf(status, sizeof status, "Checksum ou tamanho divergente. Arquivo descartado.");
     } else if (rename(partial, final)) {
         snprintf(status, sizeof status, "Arquivo conferido. Falha ao renomear o parcial.");
     } else {
@@ -479,6 +805,7 @@ int main(void)
             fclose(config);
         }
     }
+    load_local_index();
     size_t selected = 0, server = 0, matches = 0, visible[MAX_ITEMS];
     bool confirm = false, ready = false, redraw = true, refresh_matches = true;
     while (appletMainLoop()) {
@@ -513,13 +840,18 @@ int main(void)
         } else if (!confirm) {
             if (buttons & HidNpadButton_ZR) toggle_expiry();
             if (buttons & HidNpadButton_R) {
-                server = (server + 1) % 4;
+                if (local_catalog_mode)
+                    local_catalog_index = (local_catalog_index + 1) % local_catalog_count;
+                else
+                    server = (server + 1) % 4;
                 free(items);
                 items = NULL;
                 count = 0;
                 refresh_matches = true;
                 filter[0] = 0;
-                snprintf(status, sizeof status, "Pressione Y para carregar este servidor.");
+                snprintf(status, sizeof status, "%s", local_catalog_mode ?
+                         "Pressione Y para carregar esta lista local." :
+                         "Pressione Y para carregar este catálogo.");
             }
             if ((buttons & HidNpadButton_AnyDown) && selected + 1 < matches) ++selected;
             if ((buttons & HidNpadButton_AnyUp) && selected) --selected;
@@ -530,11 +862,14 @@ int main(void)
             if ((buttons & HidNpadButton_L) && keyboard(filter, sizeof filter, "Buscar jogo ou arquivo"))
                 refresh_matches = true;
             if (buttons & HidNpadButton_X) {
+                bool was_local = local_catalog_mode;
+                local_catalog_mode = false;
                 char address[URL_CAP];
                 memcpy(address, sources[server], sizeof address);
                 if (keyboard(address, sizeof address, "URL HTTPS do catalogo JSON")) {
                     if (!https_url(address)) {
                         snprintf(status, sizeof status, "URL HTTPS invalida.");
+                        local_catalog_mode = was_local;
                     } else {
                         memcpy(sources[server], address, sizeof address);
                         free(items);
@@ -553,10 +888,14 @@ int main(void)
                                  "Pressione Y para carregar o catalogo." :
                                  "Servidor ajustado nesta sessao. O microSD nao salvou a URL.");
                     }
-                }
+                } else local_catalog_mode = was_local;
             }
             if (buttons & HidNpadButton_Y) {
-                if (https_url(sources[server])) {
+                if (local_catalog_mode) {
+                    draw_task("Carregando lista local", "B  Cancelar", -1);
+                    load_catalog(NULL);
+                    refresh_matches = true;
+                } else if (https_url(sources[server])) {
                     draw_task("Carregando catálogo", "B  Cancelar", -1);
                     load_catalog(sources[server]);
                     refresh_matches = true;

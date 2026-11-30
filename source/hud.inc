@@ -153,9 +153,9 @@ static void paragraph(Surface s, int x, int y, int width, int face, Color color,
 }
 
 static Framebuffer display;
-static const Color canvas = RGB(13,16,26), shelf = RGB(23,27,43), tile = RGB(32,36,56);
-static const Color edge = RGB(60,68,97), bright = RGB(243,245,255), quiet = RGB(180,189,215);
-static const Color mint = RGB(117,239,196), active = RGB(35,61,64), violet = RGB(184,169,255);
+static const Color canvas = RGB(0,0,0), shelf = RGB(13,13,13), tile = RGB(22,22,22);
+static const Color edge = RGB(70,57,18), bright = RGB(250,250,250), quiet = RGB(174,174,174);
+static const Color gold = RGB(255,203,48), gold_tint = RGB(54,42,8), soft_gold = RGB(255,224,145);
 
 static void right_text(Surface s, int right, int y, int width, int face, Color color, const char *value)
 {
@@ -166,8 +166,8 @@ static void right_text(Surface s, int right, int y, int width, int face, Color c
 static void key_hint(Surface s, int *x, const char *key, const char *label, bool primary)
 {
     int width = measure(SMALL, key) + 20;
-    box(s, *x, 666, width, 34, primary ? mint : edge, primary ? active : tile);
-    text(s, *x + 10, 673, width - 12, SMALL, primary ? mint : bright, key);
+    box(s, *x, 666, width, 34, primary ? gold : edge, primary ? gold_tint : tile);
+    text(s, *x + 10, 673, width - 12, SMALL, primary ? gold : bright, key);
     text(s, *x + width + 9, 673, 220, SMALL, primary ? bright : quiet, label);
     *x += width + 23 + measure(SMALL, label);
 }
@@ -189,7 +189,7 @@ static Surface begin_hud(const char *section)
                 RGB(brand_icon[n], brand_icon[n + 1], brand_icon[n + 2]);
         }
     text(s, 122, 18, 400, SUBTITLE, bright, "Xfoil");
-    text(s, 123, 61, 400, SMALL, violet, section);
+    text(s, 123, 61, 400, SMALL, gold, section);
     right_text(s, 1234, 25, 440, BODY, bright, "IndicaX");
     right_text(s, 1234, 59, 440, SMALL, quiet, "Xfoil " APP_VERSION);
     return s;
@@ -199,15 +199,15 @@ static void draw_task(const char *title, const char *message, int percent)
 {
     Surface s = begin_hud("Transferências");
     box(s, 150, 195, 980, 315, edge, shelf);
-    fill(s, 186, 234, 46, 3, mint);
+    fill(s, 186, 234, 46, 3, gold);
     text(s, 186, 265, 905, SUBTITLE, bright, title);
     paragraph(s, 186, 326, 905, BODY, quiet, message, 2);
     if (percent >= 0) {
         char label[24];
         snprintf(label, sizeof label, "%d%%", percent);
         fill(s, 186, 439, 809, 9, edge);
-        fill(s, 186, 439, percent * 809 / 100, 9, mint);
-        right_text(s, 1089, 423, 82, LABEL, mint, label);
+        fill(s, 186, 439, percent * 809 / 100, 9, gold);
+        right_text(s, 1089, 423, 82, LABEL, gold, label);
     }
     framebufferEnd(&display);
 }
@@ -215,38 +215,44 @@ static void draw_task(const char *title, const char *message, int percent)
 static void draw_details(Surface s, const Item *item, bool ready)
 {
     box(s, 112, 129, 1056, 461, edge, shelf);
-    fill(s, 149, 165, 45, 3, mint);
+    fill(s, 149, 165, 45, 3, gold);
     text(s, 149, 191, 971, SUBTITLE, bright, item->title);
     text(s, 149, 253, 970, SMALL, quiet, "Jogo");
     text(s, 149, 279, 970, LABEL, bright, item->game[0] ? item->game : item->title);
     text(s, 149, 330, 970, SMALL, quiet, "Versão do jogo");
-    paragraph(s, 149, 358, 970, LABEL, violet, item->requirement[0] ? item->requirement : "Não informada", 2);
+    paragraph(s, 149, 358, 970, LABEL, soft_gold, item->requirement[0] ? item->requirement : "Não informada", 2);
     char size[48];
     snprintf(size, sizeof size, "%.1f MiB", (double)item->size / 1048576.0);
     text(s, 149, 444, 810, BODY, bright, item->file);
-    right_text(s, 1120, 444, 140, BODY, mint, size);
+    right_text(s, 1120, 444, 140, BODY, gold, size);
     if (ready) {
         text(s, 149, 499, 970, BODY, bright, "No DBI, navegue pelo microSD até a pasta abaixo.");
-        text(s, 149, 534, 970, BODY, mint, "switch/xfoil/downloads/");
+        text(s, 149, 534, 970, BODY, gold, "switch/xfoil/downloads/");
     }
 }
 
 static void draw_catalog(Surface s, size_t server, size_t selected, const size_t *visible, size_t matches)
 {
     char meta[128];
-    snprintf(meta, sizeof meta, "Servidor %zu de 4   ·   %s", server + 1,
+    snprintf(meta, sizeof meta, "%s %zu/%zu · %s",
+             local_catalog_mode ? "Lista" : "Servidor",
+             local_catalog_mode ? local_catalog_index + 1 : server + 1,
+             local_catalog_mode ? local_catalog_count : 4,
              expire_downloads ? "Expiração em 8 horas" : "Expiração desligada");
     text(s, 43, 115, 900, SUBTITLE, bright, "Baixar do catálogo");
-    text(s, 44, 162, 755, SMALL, quiet, *sources[server] ? sources[server] : "Sem servidor configurado");
-    right_text(s, 1235, 119, 430, SMALL, violet, meta);
+    const char *source_name = local_catalog_mode ? local_catalogs[local_catalog_index].title :
+                              (*sources[server] ? sources[server] : "Sem servidor configurado");
+    text(s, 44, 162, 755, SMALL, quiet, source_name);
+    right_text(s, 1235, 119, 430, SMALL, soft_gold, meta);
     snprintf(meta, sizeof meta, "%zu %s%s", matches, *filter ? "resultados · " : "arquivos", filter);
     right_text(s, 1235, 162, 430, SMALL, quiet, meta);
     box(s, 42, 197, 1196, 407, edge, shelf);
     if (!matches) {
         text(s, 67, 232, 1135, LABEL, bright, "Nenhum arquivo para mostrar");
-        text(s, 67, 275, 1135, BODY, quiet, *sources[server] ?
-             "Carregue o catálogo com Y ou ajuste a busca." :
-             "Use X para informar o endereço HTTPS do catálogo.");
+        const char *hint = local_catalog_mode ? "Pressione Y para carregar a lista local." :
+                           (*sources[server] ? "Carregue o catálogo com Y ou ajuste a busca." :
+                            "Use X para informar o endereço HTTPS do catálogo.");
+        text(s, 67, 275, 1135, BODY, quiet, hint);
         return;
     }
     text(s, 75, 207, 650, SMALL, quiet, "Arquivo");
@@ -257,9 +263,9 @@ static void draw_catalog(Surface s, size_t server, size_t selected, const size_t
         const Item *item = &items[visible[i]];
         int y = 236 + (int)(i - first) * 44;
         bool focus = i == selected;
-        box(s, 57, y, 1166, 40, focus ? mint : shelf, focus ? active : tile);
-        if (focus) fill(s, 60, y + 8, 3, 24, mint);
-        text(s, 76, y + 7, 712, BODY, focus ? mint : bright, item->title);
+        box(s, 57, y, 1166, 40, focus ? gold : shelf, focus ? gold_tint : tile);
+        if (focus) fill(s, 60, y + 8, 3, 24, gold);
+        text(s, 76, y + 7, 712, BODY, focus ? gold : bright, item->title);
         const char *ext = strrchr(item->file, '.');
         if (ext) text(s, 816, y + 8, 160, SMALL, quiet, ext + 1);
         char size[45];
@@ -281,8 +287,8 @@ static void draw_hud(size_t server, size_t selected, const size_t *visible, size
         draw_catalog(s, server, selected, visible, matches);
         if (matches) key_hint(s, &x, "A", "Detalhes", true);
         key_hint(s, &x, "Y", "Carregar", !matches);
-        key_hint(s, &x, "X", "Editar", false);
-        key_hint(s, &x, "R", "Servidor", false);
+        key_hint(s, &x, "X", local_catalog_mode ? "Lista externa" : "Editar", false);
+        key_hint(s, &x, "R", local_catalog_mode ? "Lista" : "Servidor", false);
         key_hint(s, &x, "L", "Buscar", false);
         key_hint(s, &x, "ZR", "Expiração", false);
     }
