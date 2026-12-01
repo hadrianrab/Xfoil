@@ -1,30 +1,16 @@
-Xfoil 0.5.2 — Nintendo Switch
+Xfoil 0.6.0-dev.6
 
-Extraia a pasta switch do ZIP na raiz do microSD. Para usar o catálogo
-local, coloque catalogo-index.json e todos os arquivos JSON indicados por
-ele em switch/xfoil/. Pressione Y para juntar as listas em um catálogo
-único. L busca em todos os jogos. R alterna entre o catálogo local e os
-servidores configurados. Segure a seta para percorrer os resultados.
+Copie a pasta switch para a raiz do microSD e abra o Xfoil no Homebrew Menu.
+O Xfoil usa a configuração de catálogo que já estiver em switch/xfoil.
 
-Cada lista contém um array files com title, file, url, size e exatamente
-um checksum: sha256 ou md5. game e game_requirement são opcionais. URLs
-de download e catálogos remotos precisam usar HTTPS.
+O catálogo mostra as bases. Nos detalhes, X alterna entre só a base e base + update quando disponível. A baixa a seleção. Depois da verificação, A instala.
+ZR alterna entre microSD e memória interna. Os dois espaços livres aparecem nos detalhes.
+ZL abre Instalados. Selecione o título, pressione A e confira o ID.
+X confirma a remoção do jogo inteiro, incluindo updates e DLCs.
 
-Na tela de detalhes, A baixa e verifica o arquivo. B cancela e preserva
-o parcial por até 24 horas; depois, ele é removido na próxima abertura do app.
-O prazo usa a data do arquivo no microSD e persiste após atualizações. Links
-do Google Drive devem estar compartilhados com qualquer
-pessoa que tenha o link; a confirmação para arquivos grandes é automática
-e não exige senha no Xfoil. Ao concluir um NSP ou XCI, A encaminha ao DBI. No DBI, abra
-Browse SD Card, entre em switch/xfoil/downloads e selecione o pacote
-para confirmar a instalação.
+Build de teste. A instalação e a desinstalação ainda precisam ser
+validadas em um Switch físico. Veja ESTADO-INSTALADOR.md.
 
-Após encaminhar um NSP ou XCI ao DBI, o Xfoil agenda a limpeza do arquivo.
-Quando o Xfoil for aberto novamente, ele remove o download se confirmar
-que o arquivo continua sendo o mesmo que foi encaminhado.
+Loja privada: selecione uma fonte HTTPS e pressione X para configurar a URL que termina em /api/catalog. Use Y para entrar com a conta da loja. A sessão fica em memória e o app guarda a URL da fonte.
 
-Quando o catálogo contém a base v0 e o update do mesmo Title ID, marcados
-com `install_group`/`install_role` ou claramente identificados nos nomes,
-o Xfoil baixa a base e depois o update, conferindo cada arquivo. Para o
-Zelda BOTW, a lista local atual contém somente o NSP `UPDATE 1.6`; ela não
-contém a base v0.
+Catálogo local: coloque o índice e as listas em switch/xfoil/catalogos. Y carrega toda a biblioteca, L busca em todas as listas e esquerda/direita troca de página. O app aceita a organização antiga na raiz de switch/xfoil.

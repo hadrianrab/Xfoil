@@ -12,17 +12,17 @@
 #include <switch.h>
 #include "cJSON.h"
 #include "md5.h"
+#include "installer.h"
 
 #define DATA "sdmc:/switch/xfoil"
-#define APP_VERSION "0.5.2"
+#define APP_VERSION "0.6.0-dev.6"
 #define DOWNLOADS DATA "/downloads"
-#define CLEANUP_PENDING DATA "/limpar-apos-dbi.txt"
 #define URL_CAP 1024
-#define MAX_ITEMS 8000
-#define HASH_SLOTS 16384
+#define MAX_REMOTE_ITEMS 8000
 #define MAX_LOCAL_CATALOGS 128
 #define LOCAL_INDEX_LIMIT (64 * 1024)
 #define CATALOG_LIMIT (1024 * 1024)
+#define STORE_CATALOG_LIMIT (6 * 1024 * 1024)
 #define FILE_LIMIT 9007199254740991LL
 #define PARTIAL_TTL_SECONDS (24 * 60 * 60)
 #define DOWNLOAD_BUFFER_SIZE (256 * 1024)
@@ -31,13 +31,18 @@ typedef struct {
     char title[97], game[97], requirement[97], file[97], url[URL_CAP], hash[65];
     char install_group[65], install_role[12];
     curl_off_t size;
-    bool md5;
+    bool md5, update, addon, version_known;
+    uint64_t title_id;
+    uint32_t version;
+    size_t update_index;
+    char match_name[97];
 } Item;
 
 typedef struct { char title[97], file[97]; } LocalCatalog;
 
 typedef struct {
     FILE *file;
+    const Item *item;
     curl_off_t remaining, offset, total;
     curl_off_t last_sample_bytes;
     time_t last_sample_time;
@@ -45,6 +50,8 @@ typedef struct {
     unsigned progress_frames;
     double bytes_per_second;
     bool stopped, html;
+    long http_status;
+    CURL *private_request;
 } Transfer;
 
 typedef struct {
@@ -62,11 +69,16 @@ static size_t local_catalog_count;
 static bool local_catalog_mode;
 static u64 navigation_button;
 static unsigned navigation_frames;
-static size_t local_hash_slots[HASH_SLOTS];
+static const char *local_catalog_dir;
+static InstStorage install_storage = INST_STORAGE_SD;
+static int64_t install_free_bytes[2] = { -1, -1 };
+static bool installer_ready;
 static bool find_download_pair(const Item *item, const Item **base, const Item **update);
-static bool extract_title_id(const Item *item, char output[17]);
-static const char *inferred_role(const Item *item);
+static void link_catalog_updates(void);
+static bool include_update;
+static const Item *pending_packages[2];
 
+static const char *game_name(const Item *item);
 #include "hud.inc"
 
 static bool copy_field(char *out, size_t cap, const cJSON *object,
@@ -94,6 +106,28 @@ static bool https_url(const char *url)
     return host && !memchr(url + 8, '@', host) && !strpbrk(url, "\\ \r\n\t");
 }
 
+static char store_origin[URL_CAP], store_token[65];
+
+static bool store_catalog_origin(const char *url, char origin[URL_CAP])
+{
+    if (!https_url(url)) return false;
+    const char *path = strchr(url + 8, '/');
+    if (!path || strcmp(path, "/api/catalog") || strpbrk(url, "?#%")) return false;
+    size_t length = (size_t)(path - url);
+    if (length >= URL_CAP - sizeof("/api/login")) return false;
+    memcpy(origin, url, length);
+    origin[length] = 0;
+    return true;
+}
+
+static bool store_file_url(const char *url, const char *origin)
+{
+    size_t length = strlen(origin);
+    if (!length || strncmp(url, origin, length) || strncmp(url + length, "/api/files/", 11))
+        return false;
+    const char *id = url + length + 11;
+    return strlen(id) == 48 && strspn(id, "0123456789abcdef") == 48;
+}
 static bool safe_file(const char *name)
 {
     if (!isalnum((unsigned char)name[0]) || name[strlen(name) - 1] == '.') return false;
@@ -105,98 +139,20 @@ static bool safe_file(const char *name)
 static bool title_package(const char *file)
 {
     const char *ext = strrchr(file, '.');
-    return ext && (!strcasecmp(ext, ".nsp") || !strcasecmp(ext, ".xci"));
-}
-
-static bool mark_for_cleanup(const Item *item, const Item *paired)
-{
-    const Item *candidates[2] = { item, paired };
-    if (!item || !title_package(item->file))
-        return false;
-    FILE *marker = fopen(CLEANUP_PENDING, "wb");
-    if (!marker) return false;
-    bool ok = true;
-    for (size_t i = 0; ok && i < 2 && candidates[i]; ++i) {
-        const Item *candidate = candidates[i];
-        if (i && !strcmp(candidate->file, item->file)) continue;
-        char path[256];
-        struct stat info;
-        int n = snprintf(path, sizeof path, DOWNLOADS "/%s", candidate->file);
-        if (!title_package(candidate->file) || n < 0 || n >= (int)sizeof path ||
-            stat(path, &info) || !S_ISREG(info.st_mode)) {
-            ok = false;
-            break;
-        }
-        ok = fprintf(marker, "%s\n%lld %lld\n", candidate->file,
-                     (long long)info.st_size, (long long)info.st_mtime) > 0;
-    }
-    if (fclose(marker) || !ok) {
-        remove(CLEANUP_PENDING);
-        return false;
-    }
-    return true;
-}
-
-static void clear_pending_download(void)
-{
-    FILE *marker = fopen(CLEANUP_PENDING, "rb");
-    if (!marker) return;
-    char name[98], metadata[96], path[256];
-    bool valid = true, removed = false, found = false;
-    while (valid && fgets(name, sizeof name, marker)) {
-        found = true;
-        if (!strchr(name, '\n') || !fgets(metadata, sizeof metadata, marker)) {
-            valid = false;
-            break;
-        }
-        name[strcspn(name, "\r\n")] = 0;
-        long long size, mtime;
-        if (sscanf(metadata, "%lld %lld", &size, &mtime) != 2 || size < 1 ||
-            !safe_file(name) || !title_package(name)) {
-            valid = false;
-            break;
-        }
-        int n = snprintf(path, sizeof path, DOWNLOADS "/%s", name);
-        if (n < 0 || n >= (int)sizeof path) {
-            valid = false;
-            break;
-        }
-        struct stat info;
-        int result = stat(path, &info);
-        if (!result && S_ISREG(info.st_mode) && info.st_size == size &&
-            info.st_mtime == mtime && !remove(path))
-            removed = true;
-        else if (!result || errno != ENOENT)
-            valid = false;
-    }
-    fclose(marker);
-    if (!valid || !found)
-        snprintf(status, sizeof status, "Limpeza após DBI incompleta; confira os arquivos em downloads/.");
-    else if (removed)
-        snprintf(status, sizeof status, "Arquivos usados pelo DBI removidos após o retorno ao Xfoil.");
-    else
-        snprintf(status, sizeof status, "Os arquivos usados pelo DBI já não estavam no microSD.");
-    remove(CLEANUP_PENDING);
+    return ext && (!strcasecmp(ext, ".nsp") || !strcasecmp(ext, ".xci") || !strcasecmp(ext, ".nsz"));
 }
 
 static bool is_download_partial(const char *name)
 {
-    size_t length = strlen(name);
-    if (length == 64 + 7 + 5 && !strncmp(name, "sha256-", 7) &&
-        !strcmp(name + length - 5, ".part")) {
-        for (size_t i = 7; i < length - 5; ++i)
-            if (!isxdigit((unsigned char)name[i])) return false;
-        return true;
-    }
-    if (length == 32 + 4 + 5 && !strncmp(name, "md5-", 4) &&
-        !strcmp(name + length - 5, ".part")) {
-        for (size_t i = 4; i < length - 5; ++i)
-            if (!isxdigit((unsigned char)name[i])) return false;
-        return true;
-    }
-    return false;
+    size_t prefix = !strncmp(name, "sha256-", 7) ? 7 : !strncmp(name, "md5-", 4) ? 4 : 0;
+    if (!prefix) return false;
+    size_t end = prefix + (prefix == 7 ? 64 : 32);
+    if (strlen(name) < end || (strcmp(name + end, ".part") && strcmp(name + end, ".big.part")))
+        return false;
+    for (size_t i = prefix; i < end; ++i)
+        if (!isxdigit((unsigned char)name[i])) return false;
+    return true;
 }
-
 static void clear_expired_partials(void)
 {
     time_t now = time(NULL);
@@ -218,6 +174,7 @@ static void clear_expired_partials(void)
 
 static bool read_item(Item *item, const cJSON *object)
 {
+    *item = (Item){0};
     const cJSON *size = cJSON_GetObjectItemCaseSensitive(object, "size");
     const cJSON *sha256 = cJSON_GetObjectItemCaseSensitive(object, "sha256");
     const cJSON *md5 = cJSON_GetObjectItemCaseSensitive(object, "md5");
@@ -253,8 +210,12 @@ static bool read_item(Item *item, const cJSON *object)
 
 static void load_local_index(void)
 {
-    const char *path = DATA "/catalogo-index.json";
-    FILE *file = fopen(path, "rb");
+    local_catalog_dir = DATA "/catalogos";
+    FILE *file = fopen(DATA "/catalogos/catalogo-index.json", "rb");
+    if (!file && errno == ENOENT) {
+        local_catalog_dir = DATA;
+        file = fopen(DATA "/catalogo-index.json", "rb");
+    }
     if (!file) return;
     struct stat info;
     if (fstat(fileno(file), &info) || info.st_size <= 0 || info.st_size > LOCAL_INDEX_LIMIT) {
@@ -303,7 +264,7 @@ static void load_local_index(void)
                  local_catalog_count);
 }
 
-static bool append_local_page(const char *path, Item *destination, size_t *used)
+static bool append_local_page(const char *path, Item **destination, size_t *used, size_t *capacity)
 {
     FILE *file = fopen(path, "rb");
     if (!file) return false;
@@ -326,34 +287,29 @@ static bool append_local_page(const char *path, Item *destination, size_t *used)
     const cJSON *list = cJSON_GetObjectItemCaseSensitive(root, "files");
     bool valid = cJSON_IsArray(list);
     const cJSON *entry;
+    size_t start = *used;
     if (valid) {
         cJSON_ArrayForEach(entry, list) {
-            if (*used >= MAX_ITEMS) break;
             Item item;
             if (!read_item(&item, entry)) continue;
-            uint64_t fingerprint = UINT64_C(1469598103934665603);
-            fingerprint ^= item.md5 ? 1U : 0U;
-            fingerprint *= UINT64_C(1099511628211);
-            for (const unsigned char *p = (const unsigned char *)item.hash; *p; ++p) {
-                fingerprint ^= *p;
-                fingerprint *= UINT64_C(1099511628211);
-            }
-            fingerprint ^= (uint64_t)item.size;
-            fingerprint *= UINT64_C(1099511628211);
-            size_t slot = (size_t)fingerprint & (HASH_SLOTS - 1);
-            while (local_hash_slots[slot]) {
-                const Item *previous = &destination[local_hash_slots[slot] - 1];
-                if (previous->md5 == item.md5 && previous->size == item.size &&
-                    !strcmp(previous->hash, item.hash))
+            if (*used == *capacity) {
+                size_t next = *capacity ? *capacity + *capacity / 2 : 512;
+                if (next <= *capacity || next > SIZE_MAX / sizeof item) {
+                    valid = false;
                     break;
-                slot = (slot + 1) & (HASH_SLOTS - 1);
+                }
+                Item *resized = realloc(*destination, next * sizeof item);
+                if (!resized) {
+                    valid = false;
+                    break;
+                }
+                *destination = resized;
+                *capacity = next;
             }
-            if (local_hash_slots[slot]) continue;
-            destination[*used] = item;
-            local_hash_slots[slot] = *used + 1;
-            ++*used;
+            (*destination)[(*used)++] = item;
         }
     }
+    if (!valid) *used = start;
     cJSON_Delete(root);
     return valid;
 }
@@ -376,6 +332,11 @@ static bool looks_like_html(const char *data, size_t length)
 static size_t write_data(char *data, size_t size, size_t count_bytes, void *opaque)
 {
     Transfer *transfer = opaque;
+    if (transfer->private_request) {
+        long response = 0;
+        curl_easy_getinfo(transfer->private_request, CURLINFO_RESPONSE_CODE, &response);
+        if (response != (transfer->offset ? 206 : 200)) return 0;
+    }
     if (transfer->total && size && count_bytes <= SIZE_MAX / size &&
         looks_like_html(data, size * count_bytes)) {
         transfer->html = true;
@@ -568,6 +529,35 @@ static bool google_confirmation_url(const char *url, char output[URL_CAP])
     return ok;
 }
 
+static const char *game_name(const Item *item)
+{
+    if (item->game[0]) return item->game;
+    const char *prefix = strstr(item->title, " · ");
+    return prefix ? prefix + strlen(" · ") : item->title;
+}
+
+static void transfer_context(const Item *item, char context[64])
+{
+    const char *format = strrchr(item->file, '.');
+    snprintf(context, 64, "%s  ·  %s", item->update ? "Update" : "Base", format ? format + 1 : "Arquivo");
+}
+static void format_eta(char *output, size_t cap, uint64_t remaining, double rate)
+{
+    if (rate <= 0.0) {
+        snprintf(output, cap, "Calculando…");
+        return;
+    }
+    double estimate = remaining / rate;
+    if (estimate >= 86400.0) {
+        snprintf(output, cap, "Mais de 24 h");
+        return;
+    }
+    unsigned seconds = (unsigned)estimate + (remaining != 0);
+    if (seconds >= 3600)
+        snprintf(output, cap, "%u h %02u min", seconds / 3600, (seconds / 60) % 60);
+    else
+        snprintf(output, cap, "%u min %02u s", seconds / 60, seconds % 60);
+}
 static int progress(void *opaque, curl_off_t total, curl_off_t now,
                     curl_off_t upload_total, curl_off_t upload_now)
 {
@@ -580,7 +570,7 @@ static int progress(void *opaque, curl_off_t total, curl_off_t now,
         transfer->stopped = true;
         return 1;
     }
-    if (transfer->total) {
+    if (transfer->total && transfer->item) {
         time_t current_time = time(NULL);
         curl_off_t downloaded = transfer->offset + now;
         if (!transfer->last_sample_time) {
@@ -600,29 +590,24 @@ static int progress(void *opaque, curl_off_t total, curl_off_t now,
             transfer->progress_frames = 0;
         }
         if (refresh && percent <= 100) {
-            char downloaded_text[32], total_text[32], remaining_text[32], rate_text[32];
-            char eta[32], details[256];
+            char downloaded_text[32], total_text[32], rate_text[32];
+            char eta[32], volume[105], rate[65], remaining[65], context[64];
             human_size(downloaded_text, sizeof downloaded_text, (double)downloaded, false);
             human_size(total_text, sizeof total_text, (double)transfer->total, false);
-            curl_off_t remaining = transfer->total > downloaded ? transfer->total - downloaded : 0;
-            human_size(remaining_text, sizeof remaining_text, (double)remaining, false);
-            if (transfer->bytes_per_second > 0.0) {
+            snprintf(volume, sizeof volume, "%s de %s baixados", downloaded_text, total_text);
+            uint64_t bytes_left = downloaded < transfer->total ?
+                                  (uint64_t)(transfer->total - downloaded) : 0;
+            format_eta(eta, sizeof eta, bytes_left, transfer->bytes_per_second);
+            if (transfer->bytes_per_second > 0.0)
                 human_size(rate_text, sizeof rate_text, transfer->bytes_per_second, true);
-                uint64_t seconds = (uint64_t)((double)remaining / transfer->bytes_per_second);
-                if (seconds >= 3600)
-                    snprintf(eta, sizeof eta, "%lluh %02llum", (unsigned long long)(seconds / 3600),
-                             (unsigned long long)((seconds % 3600) / 60));
-                else
-                    snprintf(eta, sizeof eta, "%llum %02llus", (unsigned long long)(seconds / 60),
-                             (unsigned long long)(seconds % 60));
-            } else {
-                snprintf(rate_text, sizeof rate_text, "calculando");
-                snprintf(eta, sizeof eta, "calculando");
-            }
-            snprintf(details, sizeof details,
-                     "Baixado %s / %s | falta %s\nTaxa %s | tempo restante %s",
-                     downloaded_text, total_text, remaining_text, rate_text, eta);
-            draw_task("Baixando arquivo", details, percent);
+            else
+                snprintf(rate_text, sizeof rate_text, "Calculando…");
+            snprintf(rate, sizeof rate, "Velocidade  %s", rate_text);
+            snprintf(remaining, sizeof remaining, "Tempo restante  %s", eta);
+            transfer_context(transfer->item, context);
+            draw_package_progress("Download", game_name(transfer->item), "Baixando",
+                                  context, volume, rate, remaining, percent,
+                                  "Cancelar e guardar o parcial");
             transfer->last_draw_time = current_time;
         }
     }
@@ -631,6 +616,12 @@ static int progress(void *opaque, curl_off_t total, curl_off_t now,
 
 static CURLcode transfer_file(const char *url, Transfer *transfer)
 {
+    char origin[URL_CAP] = "";
+    bool private_url = store_catalog_origin(url, origin) || store_file_url(url, store_origin);
+    if (private_url && (!*store_token || (*origin && strcmp(origin, store_origin)))) {
+        transfer->http_status = 401;
+        return CURLE_LOGIN_DENIED;
+    }
     if (R_FAILED(socketInitializeDefault())) return CURLE_COULDNT_CONNECT;
     CURL *curl = curl_easy_init();
     CURLcode result = CURLE_FAILED_INIT;
@@ -638,7 +629,7 @@ static CURLcode transfer_file(const char *url, Transfer *transfer)
         curl_easy_setopt(curl, CURLOPT_URL, url);
         curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
         curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, private_url ? 0L : 1L);
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
@@ -657,29 +648,58 @@ static CURLcode transfer_file(const char *url, Transfer *transfer)
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, transfer);
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "Xfoil/" APP_VERSION);
+        struct curl_slist *headers = NULL;
+        if (private_url) {
+            char authorization[96];
+            snprintf(authorization, sizeof authorization, "Authorization: Bearer %s", store_token);
+            headers = curl_slist_append(NULL, authorization);
+            memset(authorization, 0, sizeof authorization);
+            if (!headers) {
+                curl_easy_cleanup(curl);
+                socketExit();
+                return CURLE_OUT_OF_MEMORY;
+            }
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+            transfer->private_request = curl;
+        }
         result = curl_easy_perform(curl);
+        transfer->private_request = NULL;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &transfer->http_status);
+        if (private_url && transfer->http_status == 401) memset(store_token, 0, sizeof store_token);
+        if (private_url && result == CURLE_OK &&
+            transfer->http_status != (transfer->offset ? 206 : 200))
+            result = CURLE_HTTP_RETURNED_ERROR;
+        curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
     }
     socketExit();
     return result;
 }
 
+static int compare_local_url(const void *left, const void *right)
+{
+    const Item *a = left, *b = right;
+    int url = strcmp(a->url, b->url);
+    return url ? url : strcasecmp(a->title, b->title);
+}
+
+static int compare_local_title(const void *left, const void *right)
+{
+    const Item *a = left, *b = right;
+    int by_game = strcasecmp(game_name(a), game_name(b));
+    return by_game ? by_game : compare_local_url(a, b);
+}
 static void load_catalog(const char *source)
 {
     bool local = local_catalog_mode;
     if (local) {
-        Item *replacement = calloc(MAX_ITEMS, sizeof *replacement);
-        size_t valid_count = 0, failed_pages = 0;
-        memset(local_hash_slots, 0, sizeof local_hash_slots);
-        if (!replacement) {
-            snprintf(status, sizeof status, "Sem memória para juntar o catálogo.");
-            return;
-        }
+        Item *replacement = NULL;
+        size_t valid_count = 0, capacity = 0, failed_pages = 0;
         for (size_t i = 0; i < local_catalog_count; ++i) {
-            char page[160];
-            int length = snprintf(page, sizeof page, DATA "/%s", local_catalogs[i].file);
+            char page[256];
+            int length = snprintf(page, sizeof page, "%s/%s", local_catalog_dir, local_catalogs[i].file);
             if (length < 0 || (size_t)length >= sizeof page ||
-                !append_local_page(page, replacement, &valid_count))
+                !append_local_page(page, &replacement, &valid_count, &capacity))
                 ++failed_pages;
         }
         if (!valid_count) {
@@ -687,12 +707,20 @@ static void load_catalog(const char *source)
             snprintf(status, sizeof status, "Nenhuma lista local pôde ser carregada.");
             return;
         }
+        qsort(replacement, valid_count, sizeof *replacement, compare_local_url);
+        size_t unique = 1;
+        for (size_t i = 1; i < valid_count; ++i)
+            if (strcmp(replacement[unique - 1].url, replacement[i].url))
+                replacement[unique++] = replacement[i];
+        valid_count = unique;
+        qsort(replacement, valid_count, sizeof *replacement, compare_local_title);
         free(items);
         items = replacement;
         count = valid_count;
+        link_catalog_updates();
         snprintf(status, sizeof status, failed_pages ?
-                 "Catálogo parcial: %zu jogos; %zu lista(s) falharam." :
-                 "Catálogo único: %zu jogos de %zu listas.",
+                 "Catálogo parcial: %zu arquivos; %zu lista(s) falharam." :
+                 "Biblioteca: %zu arquivos em %zu listas.",
                  valid_count, failed_pages ? failed_pages : local_catalog_count);
         return;
     }
@@ -704,9 +732,12 @@ static void load_catalog(const char *source)
     }
     CURLcode result = CURLE_OK;
     size_t length = 0;
-    Transfer transfer = {.file = file, .remaining = CATALOG_LIMIT};
+    char private_origin[URL_CAP];
+    bool private_catalog = store_catalog_origin(source, private_origin);
+    size_t limit = private_catalog ? STORE_CATALOG_LIMIT : CATALOG_LIMIT;
+    Transfer transfer = {.file = file, .remaining = limit};
     result = transfer_file(source, &transfer);
-    length = CATALOG_LIMIT - transfer.remaining;
+    length = limit - transfer.remaining;
     char *json = result == CURLE_OK ? malloc(length + 1) : NULL;
     Item *replacement = NULL;
     size_t valid_count = 0;
@@ -718,13 +749,15 @@ static void load_catalog(const char *source)
         const cJSON *entry;
         if (cJSON_IsArray(list)) {
             size_t capacity = (size_t)cJSON_GetArraySize(list);
-            if (capacity > MAX_ITEMS) capacity = MAX_ITEMS;
+            if (capacity > MAX_REMOTE_ITEMS) capacity = MAX_REMOTE_ITEMS;
             if (capacity) replacement = malloc(capacity * sizeof *replacement);
             valid_catalog = !capacity || replacement;
             if (replacement) {
                 cJSON_ArrayForEach(entry, list) {
                     if (valid_count == capacity) break;
-                    if (read_item(&replacement[valid_count], entry)) ++valid_count;
+                    if (read_item(&replacement[valid_count], entry) &&
+                        (!private_catalog || store_file_url(replacement[valid_count].url, private_origin)))
+                        ++valid_count;
                 }
                 valid_catalog = valid_count > 0;
             }
@@ -738,9 +771,12 @@ static void load_catalog(const char *source)
         free(items);
         items = replacement;
         count = valid_count;
+        link_catalog_updates();
         snprintf(status, sizeof status, "%zu arquivos com checksum válido.", count);
     } else if (result != CURLE_OK) {
-        snprintf(status, sizeof status, "Catalogo: %s.", curl_easy_strerror(result));
+        if (private_catalog && transfer.http_status == 401)
+            snprintf(status, sizeof status, "Sessão expirada. Pressione Y para entrar novamente.");
+        else snprintf(status, sizeof status, "Catálogo: %s.", curl_easy_strerror(result));
     } else {
         free(replacement);
         snprintf(status, sizeof status, "Catalogo invalido ou memoria insuficiente.");
@@ -780,15 +816,34 @@ static bool verify_file(const char *path, const Item *item)
     return valid && !strcmp(hex, item->hash);
 }
 
+static FILE *open_partial(const char *path, curl_off_t offset, bool big)
+{
+    if (!big) return fopen(path, offset ? "ab" : "wb");
+    struct stat info;
+    if (stat(path, &info)) {
+        FsFileSystem *fs = NULL;
+        char native_path[FS_MAX_PATH] = {0};
+        if (errno != ENOENT || fsdevTranslatePath(path, &fs, native_path) || !fs ||
+            R_FAILED(fsFsCreateFile(fs, native_path, 0, FsCreateOption_BigFile))) return NULL;
+    }
+    return fopen(path, "ab");
+}
+static void download_paths(const Item *item, char final[256], char partial[256])
+{
+    snprintf(final, 256, DOWNLOADS "/%s", item->file);
+    snprintf(partial, 256, DOWNLOADS "/%s-%s%s.part", item->md5 ? "md5" : "sha256",
+             item->hash, item->size > UINT32_MAX ? ".big" : "");
+}
 static bool download(const Item *item)
 {
     char final[256], partial[256];
-    snprintf(final, sizeof final, DOWNLOADS "/%s", item->file);
-    snprintf(partial, sizeof partial, DOWNLOADS "/%s-%s.part",
-             item->md5 ? "md5" : "sha256", item->hash);
+    download_paths(item, final, partial);
+    bool big = item->size > UINT32_MAX;
+    char context[64];
+    transfer_context(item, context);
     struct stat info;
     if (!stat(final, &info)) {
-        draw_task("Verificando arquivo", item->file, -1);
+        draw_package_progress("Download", game_name(item), "Verificando arquivo", context, NULL, NULL, NULL, -1, NULL);
         bool valid = verify_file(final, item);
         snprintf(status, sizeof status, "%s", valid ?
                  "O arquivo ja foi baixado e conferido." : "Ja existe outro arquivo com este nome.");
@@ -803,38 +858,43 @@ static bool download(const Item *item)
         offset = 0;
     }
     if (offset < item->size) {
-        FILE *file = fopen(partial, offset ? "ab" : "wb");
+        draw_package_progress("Download", game_name(item),
+                              offset ? "Retomando download" : "Preparando download",
+                              context, NULL, NULL, NULL, -1, "Cancelar");
+        FILE *file = open_partial(partial, offset, big);
         if (!file) {
             snprintf(status, sizeof status, "Nao foi possivel gravar no microSD.");
             return false;
         }
         setvbuf(file, NULL, _IOFBF, DOWNLOAD_BUFFER_SIZE);
-        Transfer transfer = {.file = file, .remaining = item->size - offset,
+        Transfer transfer = {.file = file, .item = item, .remaining = item->size - offset,
                              .offset = offset, .total = item->size,
                              .last_sample_bytes = offset};
         CURLcode result = transfer_file(item->url, &transfer);
         if (fclose(file) && result == CURLE_OK) result = CURLE_WRITE_ERROR;
-        if (transfer.html) {
+        if (transfer.html && !store_file_url(item->url, store_origin)) {
             char confirmed[URL_CAP];
             if (!google_confirmation_url(item->url, confirmed)) {
                 snprintf(status, sizeof status,
                          "Google Drive não aceitou o link. Compartilhe como 'qualquer pessoa com o link'; não precisa de senha no Xfoil.");
                 return false;
             }
-            file = fopen(partial, offset ? "ab" : "wb");
+            file = open_partial(partial, offset, big);
             if (!file) {
                 snprintf(status, sizeof status, "Nao foi possivel continuar a gravacao no microSD.");
                 return false;
             }
             setvbuf(file, NULL, _IOFBF, DOWNLOAD_BUFFER_SIZE);
-            transfer = (Transfer){.file = file, .remaining = item->size - offset,
+            transfer = (Transfer){.file = file, .item = item, .remaining = item->size - offset,
                                   .offset = offset, .total = item->size,
                                   .last_sample_bytes = offset};
             result = transfer_file(confirmed, &transfer);
             if (fclose(file) && result == CURLE_OK) result = CURLE_WRITE_ERROR;
         }
         if (result != CURLE_OK || transfer.remaining) {
-            if (result == CURLE_RANGE_ERROR) {
+            if (transfer.http_status == 401 && store_file_url(item->url, store_origin)) {
+                snprintf(status, sizeof status, "Sessão expirada. Volte ao catálogo e pressione Y para entrar.");
+            } else if (result == CURLE_RANGE_ERROR) {
                 remove(partial);
                 snprintf(status, sizeof status, "Servidor sem retomada. Pressione A para reiniciar.");
             } else {
@@ -845,7 +905,7 @@ static bool download(const Item *item)
             return false;
         }
     }
-    draw_task("Conferindo checksum", item->file, -1);
+    draw_package_progress("Download", game_name(item), "Conferindo checksum", context, NULL, NULL, NULL, -1, NULL);
     if (!verify_file(partial, item)) {
         remove(partial);
         snprintf(status, sizeof status, "Checksum ou tamanho divergente. Arquivo descartado.");
@@ -858,135 +918,180 @@ static bool download(const Item *item)
     return false;
 }
 
-static bool contains_text_ci(const char *text, const char *needle)
+static void refresh_install_space(void)
 {
-    size_t length = strlen(needle);
-    for (; *text; ++text) {
-        size_t i = 0;
-        while (i < length && text[i] &&
-               tolower((unsigned char)text[i]) == tolower((unsigned char)needle[i])) ++i;
-        if (i == length) return true;
+    for (int i = INST_STORAGE_SD; i <= INST_STORAGE_NAND; ++i) {
+        int64_t free_bytes;
+        install_free_bytes[i] = installer_ready && installer_free_space((InstStorage)i, &free_bytes) ?
+                                free_bytes : -1;
     }
+}
+
+static bool require_space(const char *location, uint64_t needed, int64_t free_bytes)
+{
+    if (free_bytes < 0) {
+        snprintf(status, sizeof status, "Não foi possível consultar o espaço livre em %s.", location);
+        return false;
+    }
+    if (needed <= (uint64_t)free_bytes) return true;
+    char total[32], available[32];
+    human_size(total, sizeof total, (double)needed, false);
+    human_size(available, sizeof available, (double)free_bytes, false);
+    snprintf(status, sizeof status, "Espaço insuficiente em %s. Precisa de %s e há %s livres.",
+             location, total, available);
     return false;
 }
 
-static bool find_title_id_in(const char *text, char output[17])
+static bool preflight_download(const Item *const *packages, size_t count)
 {
-    for (size_t i = 0; text[i]; ++i) {
-        if (i && isxdigit((unsigned char)text[i - 1])) continue;
-        size_t j = 0;
-        while (j < 16 && isxdigit((unsigned char)text[i + j])) ++j;
-        if (j == 16 && !isxdigit((unsigned char)text[i + j])) {
-            for (j = 0; j < 16; ++j) output[j] = (char)toupper((unsigned char)text[i + j]);
-            output[16] = 0;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool extract_title_id(const Item *item, char output[17])
-{
-    return find_title_id_in(item->title, output) || find_title_id_in(item->game, output) ||
-           find_title_id_in(item->file, output);
-}
-
-static const char *inferred_role(const Item *item)
-{
-    if (contains_text_ci(item->title, "update") || contains_text_ci(item->file, "update"))
-        return "update";
-    if (contains_text_ci(item->title, "base") || contains_text_ci(item->file, "base") ||
-        contains_text_ci(item->title, "v0") || contains_text_ci(item->file, "v0"))
-        return "base";
-    return NULL;
-}
-
-static bool find_download_pair(const Item *item, const Item **base, const Item **update)
-{
-    *base = NULL;
-    *update = NULL;
-    if (!item) return false;
-    char title_id[17] = {0};
-    bool explicit_group = item->install_group[0] && item->install_role[0];
-    if (!explicit_group && !extract_title_id(item, title_id)) return false;
+    uint64_t download_bytes = 0, install_estimate = INST_SPACE_MARGIN;
     for (size_t i = 0; i < count; ++i) {
-        const Item *candidate = &items[i];
-        if (explicit_group) {
-            if (strcmp(candidate->install_group, item->install_group)) continue;
-        } else {
-            if (candidate->install_group[0]) continue;
-            char candidate_id[17] = {0};
-            if (!extract_title_id(candidate, candidate_id) || strcmp(candidate_id, title_id)) continue;
-        }
-        const char *role = candidate->install_role[0] ? candidate->install_role : inferred_role(candidate);
-        if (!role) continue;
-        if (!strcmp(role, "base")) {
-            if (*base) return false;
-            *base = candidate;
-        } else if (!strcmp(role, "update")) {
-            if (*update) return false;
-            *update = candidate;
-        }
+        const Item *item = packages[i];
+        char final[256], partial[256];
+        download_paths(item, final, partial);
+        struct stat info;
+        uint64_t present = 0;
+        if (!stat(final, &info) && S_ISREG(info.st_mode) && info.st_size == item->size)
+            present = (uint64_t)info.st_size;
+        else if (!stat(partial, &info) && S_ISREG(info.st_mode) &&
+                 info.st_size > 0 && info.st_size <= item->size)
+            present = (uint64_t)info.st_size;
+        download_bytes += (uint64_t)item->size - present;
+        /* The actual NCA sizes, particularly in NSZ, are checked after downloading. */
+        install_estimate += (uint64_t)item->size;
     }
-    return *base && *update && *base != *update &&
-           title_package((*base)->file) && title_package((*update)->file);
+    if (download_bytes) {
+        FsFileSystem *fs = NULL;
+        char path[FS_MAX_PATH] = {0};
+        s64 free_bytes = -1;
+        if (fsdevTranslatePath(DOWNLOADS, &fs, path) || !fs ||
+            R_FAILED(fsFsGetFreeSpace(fs, path, &free_bytes))) free_bytes = -1;
+        if (!require_space("microSD para o download", download_bytes, free_bytes)) return false;
+    }
+    refresh_install_space();
+    return require_space(install_storage == INST_STORAGE_SD ? "microSD" : "memória interna",
+                         install_estimate + (install_storage == INST_STORAGE_SD ? download_bytes : 0),
+                         install_free_bytes[install_storage]);
 }
 
-static bool download_selected(const Item *item)
+#include "catalog_updates.inc"
+typedef struct {
+    const Item *item;
+    char context[112];
+    u64 last_draw, sample_time, sample_bytes;
+    double rate;
+    const char *last_stage, *last_detail;
+} InstallProgressView;
+
+static void install_progress(const char *stage, const char *detail,
+                             uint64_t done, uint64_t total, void *user)
 {
-    const Item *base, *update;
-    if (!find_download_pair(item, &base, &update))
-        return download(item);
-    draw_task("Download em sequência", "Base v0 primeiro; depois, o update.", -1);
-    if (!download(base)) return false;
-    snprintf(status, sizeof status, "Base v0 conferida; iniciando o update.");
-    return download(update);
+    InstallProgressView *view = user;
+    u64 now = armTicksToNs(armGetSystemTick());
+    bool copying = !strcmp(stage, "Copiando");
+    bool new_stage = !view->last_stage || strcmp(view->last_stage, stage) ||
+                     (!copying && (!view->last_detail || strcmp(view->last_detail, detail)));
+    if (!new_stage && now - view->last_draw < 150000000ull) return;
+    view->last_draw = now;
+    view->last_stage = stage;
+    view->last_detail = copying ? NULL : detail;
+    if (!view->sample_time) {
+        view->sample_time = now;
+        view->sample_bytes = done;
+    } else if (now - view->sample_time >= 500000000ull) {
+        view->rate = (double)(done - view->sample_bytes) * 1e9 / (now - view->sample_time);
+        view->sample_time = now;
+        view->sample_bytes = done;
+    }
+
+    bool cancelable = strcmp(stage, "Registrando") != 0;
+    char processed[32], expected[32], volume[105], rate_text[32], rate[65], eta_text[32], eta[65];
+    human_size(processed, sizeof processed, (double)done, false);
+    human_size(expected, sizeof expected, (double)total, false);
+    snprintf(volume, sizeof volume, "%s de %s em conteúdo", processed, expected);
+    if (view->rate > 0.0)
+        human_size(rate_text, sizeof rate_text, view->rate, true);
+    else
+        snprintf(rate_text, sizeof rate_text, "Calculando…");
+    snprintf(rate, sizeof rate, "Ritmo de processamento  %s", rate_text);
+    format_eta(eta_text, sizeof eta_text, total > done ? total - done : 0, view->rate);
+    snprintf(eta, sizeof eta, "Tempo de cópia restante  %s", eta_text);
+    draw_package_progress("Instalação", game_name(view->item),
+                          copying ? "Copiando e verificando conteúdo" : detail, view->context,
+                          volume, copying ? rate : "Cópia concluída",
+                          copying ? eta : "Finalizando instalação",
+                          total ? (int)((double)done / total * 100.0) : -1,
+                          cancelable ? "Cancelar instalação" : NULL);
+}
+static bool install_cancel(void *user)
+{
+    (void)user;
+    padUpdate(&pad);
+    return (padGetButtonsDown(&pad) & HidNpadButton_B) != 0;
 }
 
-static bool open_dbi(const Item *item)
+static bool install_selected(void)
 {
-    char path[256];
-    snprintf(path, sizeof path, DOWNLOADS "/%s", item->file);
-    FILE *file = fopen(path, "rb");
-    char magic[4];
-    bool xci = !strcasecmp(strrchr(item->file, '.'), ".xci");
-    bool valid = file && (!xci || !fseek(file, 0x100, SEEK_SET)) &&
-                 fread(magic, 1, sizeof magic, file) == sizeof magic &&
-                 !memcmp(magic, xci ? "HEAD" : "PFS0", sizeof magic);
-    if (file) fclose(file);
-    if (!valid) {
-        snprintf(status, sizeof status, "O arquivo baixado nao tem o formato NSP ou XCI esperado.");
+    if (!installer_ready) {
+        snprintf(status, sizeof status, "Serviços de instalação indisponíveis neste ambiente.");
         return false;
     }
-    if (!envHasNextLoad()) {
-        snprintf(status, sizeof status, "Abra o DBI pelo Homebrew Menu. Arquivo em switch/xfoil/downloads.");
-        return false;
+    const Item *sequence[2] = { NULL, NULL };
+    size_t pending = 0;
+    for (size_t i = 0; i < 2 && pending_packages[i]; ++i)
+        if (!item_installed(pending_packages[i])) sequence[pending++] = pending_packages[i];
+    if (!pending) {
+        snprintf(status, sizeof status, "O conteúdo selecionado já está instalado.");
+        return true;
     }
-    static const char *const locations[] = {
-        "sdmc:/switch/DBI/DBI.nro", "sdmc:/switch/dbi.nro"
-    };
-    for (size_t i = 0; i < sizeof locations / sizeof *locations; ++i) {
-        file = fopen(locations[i], "rb");
-        if (!file) continue;
-        valid = !fseek(file, 0x10, SEEK_SET) &&
-                fread(magic, 1, sizeof magic, file) == sizeof magic &&
-                !memcmp(magic, "NRO0", sizeof magic);
-        fclose(file);
-        if (valid) {
-            const Item *base, *update;
-            bool paired = find_download_pair(item, &base, &update);
-            const Item *other = paired ? (item == base ? update : base) : NULL;
-            bool cleanup_scheduled = mark_for_cleanup(item, other);
-            if (R_SUCCEEDED(envSetNextLoad(locations[i], locations[i]))) {
-                if (!cleanup_scheduled)
-                    snprintf(status, sizeof status, "DBI aberto; limpeza automática não pôde ser agendada.");
-                return true;
-            }
-            if (cleanup_scheduled) remove(CLEANUP_PENDING);
+    char path[2][256], error[160];
+    InstInfo info[2];
+    uint64_t required = INST_SPACE_MARGIN;
+    for (size_t i = 0; i < 2 && sequence[i]; ++i) {
+        snprintf(path[i], sizeof path[i], DOWNLOADS "/%s", sequence[i]->file);
+        draw_package_progress("Instalação", game_name(sequence[i]), "Conferindo pacote", NULL, NULL, NULL, NULL, -1, NULL);
+        if (!installer_inspect(path[i], &info[i], error, sizeof error)) {
+            snprintf(status, sizeof status, "%s", error);
+            return false;
         }
     }
-    snprintf(status, sizeof status, "DBI indisponivel. Arquivo salvo em switch/xfoil/downloads.");
-    return false;
+    for (size_t i = 0; i < pending; ++i) {
+        if (info[i].nca_bytes > UINT64_MAX - required) {
+            snprintf(status, sizeof status, "O tamanho de instalação é inválido.");
+            return false;
+        }
+        required += info[i].nca_bytes;
+    }
+    refresh_install_space();
+    if (!require_space(install_storage == INST_STORAGE_SD ? "microSD" : "memória interna",
+                       required, install_free_bytes[install_storage]))
+        return false;
+    bool changed = false;
+    for (size_t i = 0; i < 2 && sequence[i]; ++i) {
+        InstResult result;
+        InstallProgressView view = { .item = sequence[i] };
+        const char *destination = install_storage == INST_STORAGE_SD ? "microSD" : "Memória interna";
+        const char *package = sequence[1] ? (i ? "2 de 2 · Update" : "1 de 2 · Base") : sequence[i]->update ? "Update" : "Base";
+        const char *format = strrchr(sequence[i]->file, '.');
+        snprintf(view.context, sizeof view.context, "%s  ·  %s  ·  %s  ·  %u arquivos de conteúdo",
+                 destination, package, format ? format + 1 : "", (unsigned)info[i].nca_count);
+        draw_package_progress("Instalação", game_name(view.item), "Preparando instalação",
+                              view.context, NULL, NULL, NULL, -1, "Cancelar instalação");
+        if (!installer_install(path[i], install_storage, install_progress, install_cancel, &view,
+                               &result, error, sizeof error)) {
+            snprintf(status, sizeof status, "%s%.134s", i ? "Base instalada. " : "", error);
+            refresh_install_space();
+            return false;
+        }
+        remember_installed(sequence[i], &result);
+        changed |= !result.already_installed;
+    }
+    bool cleaned = true;
+    for (size_t i = 0; i < 2 && sequence[i]; ++i)
+        if (remove(path[i]) && errno != ENOENT) cleaned = false;
+    snprintf(status, sizeof status, "%s", !changed ? "O conteúdo selecionado já estava instalado." : cleaned ? "Instalação concluída." : "Instalado. O download ficou no microSD.");
+    refresh_install_space();
+    return true;
 }
 
 static bool keyboard(char *text, size_t size, const char *prompt)
@@ -1001,6 +1106,8 @@ static bool keyboard(char *text, size_t size, const char *prompt)
     swkbdClose(&keyboard_config);
     return R_SUCCEEDED(result);
 }
+
+#include "store_login.inc"
 
 static bool contains(const char *text, const char *query)
 {
@@ -1037,6 +1144,103 @@ static u64 repeated_vertical(u64 pressed, u64 held)
     return 0;
 }
 
+static Result removable_title(u64 id, bool *eligible)
+{
+    *eligible = false;
+    if ((id >> 48) != 0x0100 || (id & 0xFFF) || id < 0x0100000000010000ULL)
+        return 0;
+    NsApplicationContentMetaStatus entries[16];
+    for (s32 offset = 0;;) {
+        s32 count = 0;
+        Result rc = nsListApplicationContentMetaStatus(id, offset, entries, 16, &count);
+        if (R_FAILED(rc)) return rc;
+        if (count < 0 || count > 16) return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        for (s32 i = 0; i < count; ++i)
+            if (entries[i].meta_type == NcmContentMetaType_Application &&
+                (entries[i].storageID == NcmStorageId_SdCard ||
+                 entries[i].storageID == NcmStorageId_BuiltInUser)) {
+                *eligible = true;
+                return 0;
+            }
+        if (count < 16 || offset > INT32_MAX - count) return 0;
+        offset += count;
+    }
+}
+
+static void manage_installed(void)
+{
+    s32 offset = 0;
+    bool confirm = false, refresh = true, eligible = false;
+    char name[513] = "", notice[100] = "";
+    NsApplicationRecord entry = {0};
+    NsApplicationControlData *control = malloc(sizeof *control);
+    if (!control) {
+        snprintf(status, sizeof status, "Memória insuficiente para consultar os instalados.");
+        return;
+    }
+    while (appletMainLoop()) {
+        if (refresh) {
+            s32 count = 0;
+            eligible = false;
+            name[0] = 0;
+            Result rc = nsListApplicationRecord(&entry, 1, offset, &count);
+            if (R_SUCCEEDED(rc) && !count && offset) {
+                --offset;
+                rc = nsListApplicationRecord(&entry, 1, offset, &count);
+            }
+            if (R_FAILED(rc)) {
+                snprintf(notice, sizeof notice, "Falha ao listar títulos (0x%X).", (unsigned)rc);
+                entry.application_id = 0;
+            } else if (count != 1) {
+                entry.application_id = 0;
+            } else {
+                NacpLanguageEntry *language = NULL;
+                u64 size = 0;
+                if (R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage,
+                        entry.application_id, control, sizeof *control, &size)) &&
+                    size >= sizeof control->nacp &&
+                    R_SUCCEEDED(nacpGetLanguageEntry(&control->nacp, &language)) && language)
+                    snprintf(name, sizeof name, "%.512s", language->name);
+                rc = removable_title(entry.application_id, &eligible);
+                if (R_FAILED(rc))
+                    snprintf(notice, sizeof notice, "Falha ao consultar conteúdo (0x%X).", (unsigned)rc);
+            }
+            refresh = false;
+        }
+        draw_installed(name, entry.application_id, offset, eligible, confirm, notice);
+        padUpdate(&pad);
+        u64 buttons = padGetButtonsDown(&pad);
+        if (buttons & HidNpadButton_B) {
+            if (!confirm) break;
+            confirm = false;
+        } else if (confirm && (buttons & HidNpadButton_X)) {
+            bool still_eligible = false;
+            Result rc = removable_title(entry.application_id, &still_eligible);
+            if (R_SUCCEEDED(rc) && still_eligible) rc = nsDeleteApplicationCompletely(entry.application_id);
+            if (R_FAILED(rc))
+                snprintf(notice, sizeof notice, "Falha ao desinstalar (0x%X).", (unsigned)rc);
+            else
+                snprintf(notice, sizeof notice, "%s", still_eligible ?
+                         "Título desinstalado." : "O título já está indisponível para remoção.");
+            confirm = false;
+            refresh = true;
+        } else if (!confirm && eligible && (buttons & HidNpadButton_A)) {
+            confirm = true;
+            notice[0] = 0;
+        } else if (!confirm && entry.application_id) {
+            if ((buttons & HidNpadButton_AnyUp) && offset > 0) {
+                --offset;
+                refresh = true;
+            } else if ((buttons & HidNpadButton_AnyDown) && offset < INT32_MAX - 1) {
+                ++offset;
+                refresh = true;
+            }
+            if (refresh) notice[0] = 0;
+        }
+        svcSleepThread(16000000);
+    }
+    free(control);
+}
 int main(void)
 {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -1050,10 +1254,10 @@ int main(void)
     if (R_FAILED(screen)) return 1;
     mkdir(DATA, 0777);
     mkdir(DOWNLOADS, 0777);
-    clear_pending_download();
+    mkdir(DATA "/installed", 0777);
     clear_expired_partials();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
-        draw_task("Falha ao inicializar HTTPS", "+  Sair", -1);
+        draw_task("Falha ao iniciar a conexão", "O Xfoil não conseguiu inicializar o HTTPS.", "+", "Sair");
         while (appletMainLoop()) {
             padUpdate(&pad);
             if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
@@ -1075,15 +1279,34 @@ int main(void)
             fclose(config);
         }
     }
+    installer_ready = installer_init();
     load_local_index();
-    size_t selected = 0, server = 0, matches = 0, visible[MAX_ITEMS];
+    size_t selected = 0, server = 0, matches = 0, visible_capacity = 0;
+    size_t *visible = NULL;
     bool confirm = false, ready = false, redraw = true, refresh_matches = true;
     while (appletMainLoop()) {
+        if (refresh_matches && count > visible_capacity) {
+            size_t *resized = realloc(visible, count * sizeof *visible);
+            if (resized) {
+                visible = resized;
+                visible_capacity = count;
+            } else {
+                snprintf(status, sizeof status, "Memória insuficiente para exibir o catálogo.");
+                free(items);
+                items = NULL;
+                count = 0;
+            }
+        }
         if (refresh_matches) {
             matches = 0;
-            for (size_t i = 0; i < count; ++i)
-                if (contains(items[i].title, filter) || contains(items[i].game, filter))
+            for (size_t i = 0; i < count; ++i) {
+                const Item *item = &items[i];
+                if (item->update || item->addon) continue;
+                const Item *update = item->update_index < count ? &items[item->update_index] : NULL;
+                if (contains(item->title, filter) || contains(item->game, filter) ||
+                    (update && (contains(update->title, filter) || contains(update->game, filter))))
                     visible[matches++] = i;
+            }
             if (selected >= matches) selected = 0;
             refresh_matches = false;
         }
@@ -1106,14 +1329,39 @@ int main(void)
             redraw = true;
             continue;
         }
+        if (confirm && !ready && matches && (buttons & HidNpadButton_X)) {
+            const Item *base, *update;
+            if (find_download_pair(&items[visible[selected]], &base, &update)) {
+                include_update = !include_update;
+                status[0] = 0;
+                redraw = true;
+                continue;
+            }
+        }
+        if (confirm && matches && (buttons & HidNpadButton_ZR)) {
+            install_storage = install_storage == INST_STORAGE_SD ? INST_STORAGE_NAND : INST_STORAGE_SD;
+            refresh_install_space();
+            redraw = true;
+            continue;
+        }
         if (confirm && matches && (buttons & HidNpadButton_A)) {
             const Item *item = &items[visible[selected]];
             if (ready) {
-                if (open_dbi(item)) break;
+                if (install_selected()) {
+                    ready = false;
+                    confirm = false;
+                }
             } else {
                 ready = download_selected(item) && title_package(item->file);
+                if (ready) refresh_install_space();
             }
         } else if (!confirm) {
+            if (buttons & HidNpadButton_ZL) {
+                if (installer_ready) manage_installed();
+                else snprintf(status, sizeof status, "Serviço de títulos indisponível.");
+                redraw = true;
+                continue;
+            }
             if (buttons & HidNpadButton_R) {
                 if (local_catalog_mode) {
                     local_catalog_mode = false;
@@ -1134,10 +1382,19 @@ int main(void)
                          "Pressione Y para carregar todas as listas juntas." :
                          "Pressione Y para carregar este catálogo.");
             }
+            if (matches > ROWS && (buttons & HidNpadButton_Left)) {
+                size_t page = selected / ROWS;
+                selected = page ? (page - 1) * ROWS : ((matches - 1) / ROWS) * ROWS;
+            } else if (matches > ROWS && (buttons & HidNpadButton_Right)) {
+                size_t next = (selected / ROWS + 1) * ROWS;
+                selected = next < matches ? next : 0;
+            }
             if ((buttons & HidNpadButton_AnyDown) && selected + 1 < matches) ++selected;
             if ((buttons & HidNpadButton_AnyUp) && selected) --selected;
             if ((buttons & HidNpadButton_A) && matches && count) {
                 confirm = true;
+                include_update = false;
+                refresh_install_space();
                 status[0] = 0;
             }
             if ((buttons & HidNpadButton_L) && keyboard(filter, sizeof filter, "Buscar jogo ou arquivo"))
@@ -1147,7 +1404,7 @@ int main(void)
                 local_catalog_mode = false;
                 char address[URL_CAP];
                 memcpy(address, sources[server], sizeof address);
-                if (keyboard(address, sizeof address, "URL HTTPS do catalogo JSON")) {
+                if (keyboard(address, sizeof address, "URL HTTPS do catálogo. Loja privada termina em /api/catalog")) {
                     if (!https_url(address)) {
                         snprintf(status, sizeof status, "URL HTTPS invalida.");
                         local_catalog_mode = was_local;
@@ -1173,11 +1430,16 @@ int main(void)
             }
             if (buttons & HidNpadButton_Y) {
                 if (local_catalog_mode) {
-                    draw_task("Carregando lista local", "B  Cancelar", -1);
+                    draw_task("Carregando biblioteca", "Reunindo as listas do microSD.", NULL, NULL);
                     load_catalog(NULL);
                     refresh_matches = true;
                 } else if (https_url(sources[server])) {
-                    draw_task("Carregando catálogo", "B  Cancelar", -1);
+                    char origin[URL_CAP];
+                    if (store_catalog_origin(sources[server], origin) && !store_sign_in(sources[server])) {
+                        redraw = true;
+                        continue;
+                    }
+                    draw_task("Carregando catálogo", "Consultando a fonte selecionada.", "B", "Cancelar");
                     load_catalog(sources[server]);
                     refresh_matches = true;
                 } else snprintf(status, sizeof status, "Informe primeiro um servidor HTTPS com X.");
@@ -1187,6 +1449,9 @@ int main(void)
         svcSleepThread(16000000);
     }
     free(items);
+    free(visible);
+    wipe_secret(store_token, sizeof store_token);
+    installer_exit();
     curl_global_cleanup();
     framebufferClose(&display);
     return 0;

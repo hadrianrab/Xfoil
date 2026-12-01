@@ -165,50 +165,115 @@ static void right_text(Surface s, int right, int y, int width, int face, Color c
 
 static void key_hint(Surface s, int *x, const char *key, const char *label, bool primary)
 {
-    int width = measure(SMALL, key) + 20;
-    box(s, *x, 666, width, 34, primary ? gold : edge, primary ? gold_tint : tile);
-    text(s, *x + 10, 673, width - 12, SMALL, primary ? gold : bright, key);
-    text(s, *x + width + 9, 673, 220, SMALL, primary ? bright : quiet, label);
-    *x += width + 23 + measure(SMALL, label);
+    int key_width = measure(SMALL, key) + 22;
+    int label_width = measure(SMALL, label);
+    int width = key_width + label_width + 32;
+    box(s, *x, 664, width, 42, primary ? gold : edge, primary ? gold : tile);
+    box(s, *x + 6, 671, key_width, 28, primary ? gold_tint : gold, primary ? gold_tint : gold);
+    text(s, *x + 17, 674, key_width - 10, SMALL, primary ? gold : canvas, key);
+    text(s, *x + key_width + 16, 674, label_width + 2, SMALL, primary ? canvas : bright, label);
+    *x += width + 12;
 }
 
 static Surface begin_hud(const char *section)
 {
     u32 stride;
     uint32_t *pixels = framebufferBegin(&display, &stride);
-    Surface s = {pixels, stride / sizeof *pixels};
+    Surface s = { pixels, stride / sizeof *pixels };
     fill(s, 0, 0, UI_WIDTH, UI_HEIGHT, canvas);
-    fill(s, 0, 0, UI_WIDTH, 104, shelf);
-    fill(s, 0, 103, UI_WIDTH, 1, edge);
+    fill(s, 0, 0, UI_WIDTH, 96, shelf);
+    fill(s, 0, 0, UI_WIDTH, 3, gold);
+    fill(s, 0, 95, UI_WIDTH, 1, edge);
     fill(s, 0, 650, UI_WIDTH, 70, shelf);
-    fill(s, 0, 650, UI_WIDTH, 1, edge);
+    fill(s, 0, 650, UI_WIDTH, 2, edge);
     for (int y = 0; y < 64; ++y)
         for (int x = 0; x < 64; ++x) {
             unsigned n = (y * 64 + x) * 3;
-            s.pixels[(20 + y) * s.stride + 42 + x] =
+            s.pixels[(17 + y) * s.stride + 42 + x] =
                 RGB(brand_icon[n], brand_icon[n + 1], brand_icon[n + 2]);
         }
-    text(s, 122, 18, 400, SUBTITLE, bright, "Xfoil");
-    text(s, 123, 61, 400, SMALL, gold, section);
-    right_text(s, 1234, 25, 440, BODY, bright, "IndicaX");
-    right_text(s, 1234, 59, 440, SMALL, quiet, "Xfoil " APP_VERSION);
+    text(s, 122, 29, 340, SUBTITLE, bright, "Xfoil");
+    right_text(s, 1236, 18, 530, LABEL, gold, section);
+    right_text(s, 1236, 55, 530, SMALL, quiet, APP_VERSION);
     return s;
 }
 
-static void draw_task(const char *title, const char *message, int percent)
+static void draw_installed(const char *name, u64 id, s32 offset, bool eligible,
+                           bool confirm, const char *notice)
 {
-    Surface s = begin_hud("Transferências");
-    box(s, 150, 195, 980, 315, edge, shelf);
-    fill(s, 186, 234, 46, 3, gold);
-    text(s, 186, 265, 905, SUBTITLE, bright, title);
-    paragraph(s, 186, 326, 905, BODY, quiet, message, 2);
+    Surface s = begin_hud(confirm ? "Confirmar remoção" : "Instalados");
+    box(s, 42, 122, 1196, 462, edge, shelf);
+    char position[48];
+    snprintf(position, sizeof position, "Título %ld", (long)offset + 1);
+    if (id && !confirm) right_text(s, 1200, 150, 240, SMALL, quiet, position);
+    const char *title = id ? (name[0] ? name : "Título sem nome") : "Nenhum título disponível";
+    paragraph(s, 76, 182, 1122, SUBTITLE, bright, title, 2);
+    if (id) {
+        char identifier[48];
+        snprintf(identifier, sizeof identifier, "ID do título  %016llX", (unsigned long long)id);
+        text(s, 76, 285, 1120, SMALL, quiet, identifier);
+    }
+    if (confirm) {
+        box(s, 76, 342, 1128, 94, gold, gold_tint);
+        text(s, 100, 361, 1080, LABEL, gold, "Remover este jogo?");
+        text(s, 100, 401, 1080, SMALL, bright, "A remoção inclui os updates e DLCs instalados.");
+    } else if (id && !eligible && !notice[0]) {
+        text(s, 76, 342, 1120, BODY, quiet, "Remoção indisponível para este título.");
+    }
+    if (notice[0]) paragraph(s, 76, 468, 1120, BODY, gold, notice, 2);
+    int x = 42;
+    if (confirm) key_hint(s, &x, "X", "Confirmar remoção", true);
+    else if (eligible) key_hint(s, &x, "A", "Desinstalar", true);
+    if (!confirm && id) key_hint(s, &x, "↑/↓", "Navegar", false);
+    key_hint(s, &x, "B", confirm ? "Cancelar" : "Voltar", false);
+    framebufferEnd(&display);
+}
+
+static void draw_task(const char *title, const char *message, const char *key, const char *action)
+{
+    Surface s = begin_hud("Catálogo");
+    box(s, 42, 122, 1196, 462, edge, shelf);
+    fill(s, 76, 180, 48, 3, gold);
+    paragraph(s, 76, 208, 1120, SUBTITLE, bright, title, 2);
+    paragraph(s, 76, 315, 1120, BODY, quiet, message, 3);
+    if (key) {
+        int x = 42;
+        key_hint(s, &x, key, action, true);
+    }
+    framebufferEnd(&display);
+}
+
+static void draw_package_progress(const char *section, const char *game, const char *stage,
+                                  const char *context, const char *volume, const char *rate,
+                                  const char *eta, int percent, const char *cancel_label)
+{
+    Surface s = begin_hud(section);
+    box(s, 42, 122, 1196, 462, edge, shelf);
+    paragraph(s, 76, 155, 1120, SUBTITLE, bright, game, 2);
+    text(s, 76, 258, 1120, LABEL, gold, stage);
+    if (context && context[0]) text(s, 76, 306, 1120, SMALL, quiet, context);
     if (percent >= 0) {
+        if (percent > 100) percent = 100;
         char label[24];
         snprintf(label, sizeof label, "%d%%", percent);
-        fill(s, 186, 439, 809, 9, edge);
-        fill(s, 186, 439, percent * 809 / 100, 9, gold);
-        right_text(s, 1089, 423, 82, LABEL, gold, label);
-        text(s, 186, 474, 905, SMALL, quiet, "B  Cancelar e guardar o parcial");
+        if (volume) text(s, 76, 367, 920, BODY, bright, volume);
+        right_text(s, 1204, 352, 168, SUBTITLE, gold, label);
+        rounded(s, 76, 410, 1128, 24, tile);
+        int progress_width = percent * 1128 / 100;
+        if (progress_width >= 16) rounded(s, 76, 410, progress_width, 24, gold);
+        else if (progress_width > 0) fill(s, 81, 417, progress_width, 10, gold);
+        if (rate) {
+            box(s, 76, 468, 554, 68, edge, tile);
+            text(s, 97, 490, 512, BODY, bright, rate);
+        }
+        if (eta) {
+            box(s, 650, 468, 554, 68, edge, tile);
+            text(s, 671, 490, 512, BODY, bright, eta);
+        }
+    }
+    if (cancel_label) {
+        int x = 42;
+        key_hint(s, &x, "B", cancel_label, false);
     }
     framebufferEnd(&display);
 }
@@ -224,105 +289,134 @@ static void human_size(char *output, size_t capacity, double bytes, bool per_sec
     snprintf(output, capacity, "%.1f %s%s", bytes, units[unit], per_second ? "/s" : "");
 }
 
+static void storage_row(Surface s, int y, InstStorage storage, const char *label)
+{
+    bool selected = install_storage == storage;
+    char space[48];
+    int64_t bytes = install_free_bytes[storage];
+    if (bytes >= 0) human_size(space, sizeof space, (double)bytes, false);
+    else snprintf(space, sizeof space, "Indisponível");
+    box(s, 800, y, 412, 84, selected ? gold : edge, selected ? gold_tint : tile);
+    if (selected) fill(s, 805, y + 14, 3, 56, gold);
+    text(s, 820, y + 12, 260, BODY, selected ? gold : bright, label);
+    if (selected) right_text(s, 1192, y + 15, 118, SMALL, gold, "Selecionado");
+    text(s, 820, y + 48, 130, SMALL, quiet, "Espaço livre");
+    right_text(s, 1192, y + 46, 225, BODY, bright, space);
+}
+
 static void draw_details(Surface s, const Item *item, bool ready)
 {
     const Item *base, *update;
     bool paired = find_download_pair(item, &base, &update);
-    box(s, 112, 129, 1056, 461, edge, shelf);
-    fill(s, 149, 165, 45, 3, gold);
-    text(s, 149, 191, 971, SUBTITLE, bright, item->title);
-    text(s, 149, 253, 970, SMALL, quiet, "Jogo");
-    text(s, 149, 279, 970, LABEL, bright, item->game[0] ? item->game : item->title);
-    text(s, 149, 330, 970, SMALL, quiet, "Versão do jogo");
-    paragraph(s, 149, 358, 970, LABEL, soft_gold, item->requirement[0] ? item->requirement : "Não informada", 2);
+    bool show_update = update && (ready ? pending_packages[0] == update ||
+                                  pending_packages[1] == update : include_update);
+    bool show_base = !ready || pending_packages[0] == base;
+    double bytes = (show_base ? (double)base->size : 0) + (show_update ? (double)update->size : 0);
     char size[48];
-    if (paired) {
-        human_size(size, sizeof size, (double)(base->size + update->size), false);
-        text(s, 149, 423, 620, SMALL, quiet, "Download sequencial: Base v0 + Update");
-        right_text(s, 1120, 423, 200, BODY, gold, size);
-        text(s, 149, 444, 970, SMALL, bright, base->file);
-        text(s, 149, 466, 970, SMALL, bright, update->file);
-    } else {
-        human_size(size, sizeof size, (double)item->size, false);
-        text(s, 149, 423, 500, SMALL, quiet, "Tamanho do arquivo");
-        text(s, 149, 444, 810, BODY, bright, item->file);
-        right_text(s, 1120, 423, 200, BODY, gold, size);
+    human_size(size, sizeof size, bytes, false);
+
+    paragraph(s, 42, 118, 1196, SUBTITLE, bright, game_name(item), 2);
+    box(s, 42, 226, 710, 355, edge, shelf);
+    box(s, 774, 226, 464, 355, edge, shelf);
+    text(s, 70, 251, 650, LABEL, gold, "Conteúdo");
+    text(s, 800, 251, 410, LABEL, gold, "Destino da instalação");
+
+    const char *choice = show_update ? (show_base ? "Base + update" : "Só o update") : "Só a base";
+    text(s, 70, 303, 650, SUBTITLE, bright, choice);
+    if (paired && !ready) {
+        char update_text[100];
+        if (update->version_known) snprintf(update_text, sizeof update_text, "Update disponível · v%u", update->version);
+        else snprintf(update_text, sizeof update_text, "Update disponível");
+        text(s, 70, 359, 650, BODY, quiet, update_text);
+    } else if (ready && !show_base) {
+        text(s, 70, 359, 650, BODY, quiet, "Base já instalada");
     }
-    if (ready) {
-        text(s, 149, 499, 970, BODY, bright,
-             paired ? "Base v0 e update conferidos; abra o DBI pela pasta abaixo." :
-                      "No DBI, navegue pelo microSD até a pasta abaixo.");
-        text(s, 149, 534, 970, BODY, gold, "switch/xfoil/downloads/");
-    } else if (!paired && inferred_role(item) && !strcmp(inferred_role(item), "update")) {
-        text(s, 149, 510, 970, BODY, soft_gold,
-             "A fonte não lista a base v0; este arquivo contém só o update.");
-    }
+    fill(s, 70, 403, 654, 1, edge);
+    text(s, 70, 433, 342, BODY, quiet, ready ? "Tamanho conferido" : "Tamanho do download");
+    right_text(s, 724, 418, 345, SUBTITLE, bright, size);
+    if (item->requirement[0])
+        paragraph(s, 70, 491, 650, SMALL, quiet, item->requirement, 2);
+    storage_row(s, 299, INST_STORAGE_SD, "Cartão microSD");
+    storage_row(s, 396, INST_STORAGE_NAND, "Memória interna");
+    text(s, 800, 522, 412, SMALL, quiet, "Os downloads ficam no microSD.");
 }
 
 static void draw_catalog(Surface s, size_t server, size_t selected, const size_t *visible, size_t matches)
 {
-    char meta[128];
-    if (local_catalog_mode)
-        snprintf(meta, sizeof meta, "Lista unificada");
-    else
-        snprintf(meta, sizeof meta, "Servidor %zu/4", server + 1);
-    text(s, 43, 115, 900, SUBTITLE, bright, "Baixar do catálogo");
-    const char *source_name = local_catalog_mode ? "Todas as listas locais em uma busca" :
-                              (*sources[server] ? sources[server] : "Sem servidor configurado");
-    text(s, 44, 162, 755, SMALL, quiet, source_name);
-    right_text(s, 1235, 119, 430, SMALL, soft_gold, meta);
-    snprintf(meta, sizeof meta, "%zu %s%s", matches, *filter ? "resultados · " : "arquivos", filter);
-    right_text(s, 1235, 162, 430, SMALL, quiet, meta);
-    box(s, 42, 197, 1196, 407, edge, shelf);
+    char source[64], totals[128];
+    if (local_catalog_mode) snprintf(source, sizeof source, "Biblioteca do microSD");
+    else snprintf(source, sizeof source, "Fonte HTTPS %zu de 4", server + 1);
+    text(s, 42, 115, 450, LABEL, bright, source);
+    snprintf(totals, sizeof totals, "%zu %s", matches, matches == 1 ? "jogo" : "jogos");
+    right_text(s, 1238, 120, 260, BODY, gold, totals);
+    if (*filter) {
+        snprintf(totals, sizeof totals, "Busca · %s", filter);
+        text(s, 500, 120, 440, SMALL, quiet, totals);
+    }
+    box(s, 42, 162, 1196, 433, edge, shelf);
     if (!matches) {
-        text(s, 67, 232, 1135, LABEL, bright, "Nenhum arquivo para mostrar");
-        const char *hint = local_catalog_mode ? "Pressione Y para carregar o catálogo unificado." :
-                           (*sources[server] ? "Carregue o catálogo com Y ou ajuste a busca." :
-                            "Use X para informar o endereço HTTPS do catálogo.");
-        text(s, 67, 275, 1135, BODY, quiet, hint);
+        const char *title = *filter ? "Nenhum jogo encontrado" : "Sua biblioteca";
+        const char *hint = *filter ? "Altere o termo da busca." :
+                           local_catalog_mode || *sources[server] ? "Carregue a fonte selecionada para ver os jogos." :
+                           "Configure o endereço HTTPS do catálogo para carregar a biblioteca.";
+        text(s, 76, 212, 1120, SUBTITLE, bright, title);
+        paragraph(s, 76, 276, 1120, BODY, quiet, hint, 2);
         return;
     }
-    text(s, 75, 207, 650, SMALL, quiet, "Arquivo");
-    text(s, 816, 207, 190, SMALL, quiet, "Formato");
-    right_text(s, 1202, 207, 140, SMALL, quiet, "Tamanho");
+    text(s, 76, 177, 224, SMALL, quiet, "Jogo");
+    if (matches > ROWS) {
+        char page[80];
+        snprintf(page, sizeof page, "←  Página %zu de %zu  →", selected / ROWS + 1,
+                 (matches - 1) / ROWS + 1);
+        text(s, 302, 177, 470, SMALL, soft_gold, page);
+    }
+    text(s, 805, 177, 170, SMALL, quiet, "Formato");
+    text(s, 945, 177, 120, SMALL, quiet, "Update");
+    right_text(s, 1204, 177, 132, SMALL, quiet, "Base");
     size_t first = selected / ROWS * ROWS;
     for (size_t i = first; i < matches && i < first + ROWS; ++i) {
         const Item *item = &items[visible[i]];
-        int y = 236 + (int)(i - first) * 44;
+        int y = 211 + (int)(i - first) * 45;
         bool focus = i == selected;
-        box(s, 57, y, 1166, 40, focus ? gold : shelf, focus ? gold_tint : tile);
-        if (focus) fill(s, 60, y + 8, 3, 24, gold);
-        text(s, 76, y + 7, 712, BODY, focus ? gold : bright, item->title);
+        box(s, 56, y, 1168, 40, focus ? gold : shelf, focus ? gold_tint : tile);
+        if (focus) fill(s, 61, y + 8, 3, 24, gold);
+        text(s, 76, y + 6, 705, BODY, focus ? gold : bright, game_name(item));
         const char *ext = strrchr(item->file, '.');
-        if (ext) text(s, 816, y + 8, 160, SMALL, quiet, ext + 1);
-        char size[45];
+        if (ext) text(s, 805, y + 8, 118, SMALL, bright, ext + 1);
+        if (item->update_index < count) text(s, 945, y + 8, 125, SMALL, gold, "Disponível");
+        char size[48];
         human_size(size, sizeof size, (double)item->size, false);
-        right_text(s, 1202, y + 8, 141, SMALL, quiet, size);
+        right_text(s, 1204, y + 8, 132, SMALL, bright, size);
     }
 }
 
 static void draw_hud(size_t server, size_t selected, const size_t *visible, size_t matches,
                      bool confirm, bool ready)
 {
-    Surface s = begin_hud(confirm ? "Detalhes do arquivo" : "Catálogo");
+    Surface s = begin_hud(confirm ? "Instalação" : "Catálogo");
     int x = 42;
     if (confirm && matches) {
         const Item *item = &items[visible[selected]];
-        const Item *base, *update;
-        bool paired = find_download_pair(item, &base, &update);
         draw_details(s, item, ready);
-        key_hint(s, &x, "A", ready ? "Abrir DBI" : paired ? "Baixar Base + Update" : "Baixar e verificar", true);
+        key_hint(s, &x, "A", ready ? "Instalar" : "Baixar seleção", true);
+        if (!ready && item->update_index < count)
+            key_hint(s, &x, "X", include_update ? "Só a base" : "Incluir update", false);
+        key_hint(s, &x, "ZR", "Trocar destino", false);
         key_hint(s, &x, "B", "Voltar", false);
     } else {
         draw_catalog(s, server, selected, visible, matches);
-        if (matches) key_hint(s, &x, "A", "Detalhes", true);
-        key_hint(s, &x, "Y", "Carregar", !matches);
-        key_hint(s, &x, "X", "Editar URL", false);
-        key_hint(s, &x, "R", local_catalog_mode ? "Servidores" : "Próxima fonte", false);
-        key_hint(s, &x, "L", "Buscar", false);
+        if (matches) key_hint(s, &x, "A", "Abrir jogo", true);
+        key_hint(s, &x, "Y", "Carregar", !matches && (local_catalog_mode || sources[server][0]));
+        if (!local_catalog_mode) key_hint(s, &x, "X", "Editar URL", !matches && !sources[server][0]);
+        key_hint(s, &x, "R", "Fonte", false);
+        if (matches || *filter) key_hint(s, &x, "L", "Buscar", false);
+        key_hint(s, &x, "ZL", "Instalados", false);
     }
-    x = 1126;
+    x = 1122;
     key_hint(s, &x, "+", "Sair", false);
-    text(s, 44, 619, 1170, SMALL, quiet, status);
+    if (*status) {
+        box(s, 42, 603, 1196, 36, edge, tile);
+        text(s, 58, 609, 1164, SMALL, soft_gold, status);
+    }
     framebufferEnd(&display);
 }

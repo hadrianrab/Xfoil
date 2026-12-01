@@ -1,11 +1,11 @@
-# Xfoil 0.5.2
+# Xfoil 0.6.0-dev.6
 
 Homebrew para Nintendo Switch com interface escura e destaque amarelo.
 O catálogo pode vir de uma URL HTTPS ou de listas locais paginadas.
 
 Extraia a pasta `switch` do ZIP na raiz do microSD e abra Xfoil pelo
 Homebrew Menu. Para o catálogo local, coloque `catalogo-index.json` e os
-arquivos JSON referenciados no índice em `switch/xfoil/`. Pressione Y
+arquivos JSON referenciados no índice em `switch/xfoil/catalogos/`. Pressione Y
 para juntar todas as listas em uma só; a busca L consulta todos os jogos.
 R alterna entre o catálogo local unificado e os servidores configurados.
 Segure para cima ou para baixo para percorrer os resultados continuamente.
@@ -35,17 +35,25 @@ Links do Google Drive precisam estar compartilhados para qualquer pessoa
 com o link. A confirmação de download de arquivos grandes é tratada pelo
 Xfoil e não usa uma senha configurada no aplicativo.
 
-Em um NSP ou XCI conferido, A abre o DBI se ele estiver no cartão e o
-Homebrew Menu aceitar o encaminhamento. No DBI, use Browse SD Card e
-navegue até `switch/xfoil/downloads` para selecionar e confirmar a
-instalação. O Xfoil encaminha ao DBI; a seleção final continua no DBI.
+Em um NSP ou XCI conferido, A instala o título direto pelo Xfoil, sem
+passar pelo DBI. A tela de detalhes mostra o destino (microSD por padrão,
+X alterna para a memória interna) e o espaço livre; o progresso aparece em
+percentual e B cancela, desfazendo o que já foi registrado. O Xfoil confere a
+estrutura do pacote, o hash de cada NCA, a lista de conteúdos do CNMT e o
+espaço livre antes de registrar o título no menu HOME. Update e DLC só são
+instalados se a base já estiver no console (ou vier no mesmo pacote).
+Somente jogo, update e DLC são aceitos; nunca firmware ou conteúdo de
+sistema. Y abre o DBI como alternativa, caso a instalação direta falhe.
 
-Depois de encaminhar um NSP ou XCI ao DBI, o Xfoil agenda a limpeza daquele
-arquivo. Ao abrir o Xfoil novamente, ele remove o download após conferir
-que o arquivo ainda é o mesmo que foi encaminhado.
+Depois de uma instalação concluída, o Xfoil apaga os arquivos usados da pasta
+`switch/xfoil/downloads`. Se algo falhar, os arquivos ficam no microSD.
+NSZ ainda não é suportado: só entra depois de implementar e validar a
+descompressão.
 
 Quando o catálogo contém a base v0 e o update do mesmo Title ID, marcados
 com `install_group`/`install_role` ou claramente identificados nos nomes,
 o Xfoil baixa a base e depois o update, conferindo cada arquivo. Para o
 Zelda BOTW, a lista local atual contém somente o NSP `UPDATE 1.6`; ela não
 contém a base v0.
+
+Catálogo local: coloque o índice e as listas em switch/xfoil/catalogos. Y carrega toda a biblioteca, L busca em todas as listas e esquerda/direita troca de página. O app aceita a organização antiga na raiz de switch/xfoil.
