@@ -224,7 +224,7 @@ static void draw_installed(const char *name, u64 id, s32 offset, bool eligible,
     int x = 42;
     if (confirm) key_hint(s, &x, "X", "Confirmar remoção", true);
     else if (eligible) key_hint(s, &x, "A", "Desinstalar", true);
-    if (!confirm && id) key_hint(s, &x, "↑/↓", "Navegar", false);
+    if (!confirm && id) key_hint(s, &x, "D-Pad", "Navegar", false);
     key_hint(s, &x, "B", confirm ? "Cancelar" : "Voltar", false);
     framebufferEnd(&display);
 }
@@ -243,10 +243,67 @@ static void draw_task(const char *title, const char *message, const char *key, c
     framebufferEnd(&display);
 }
 
+static void draw_queue_panel(Surface s)
+{
+    static const char *const labels[] = {
+        "Na fila", "Baixando", "Instalando", "Instalado", "Erro", "Pausado"
+    };
+    const Color success = RGB(132, 223, 156), failure = RGB(255, 123, 115);
+    box(s, 787, 122, 451, 462, edge, shelf);
+    char title[85];
+    snprintf(title, sizeof title, "%zu/%zu processados · %zu erros",
+             queue_done + queue_errors, queue_length, queue_errors);
+    text(s, 807, 143, 408, BODY, gold, title);
+    size_t first = queue_current < 4 ? 0 : queue_current - 4;
+    if (queue_length > 8 && first > queue_length - 8) first = queue_length - 8;
+    for (size_t i = first; i < queue_length && i - first < 8; ++i) {
+        const QueueRow *row = &queue_rows[i];
+        int y = 181 + (int)(i - first) * 46;
+        bool active = i == queue_current;
+        Color ink = row->state == QUEUE_ERROR ? failure : row->state == QUEUE_DONE ? success :
+                    row->state == QUEUE_WAITING ? quiet : gold;
+        box(s, 802, y, 421, 41, active ? gold : shelf, active ? gold_tint : tile);
+        text(s, 815, y + 10, 109, SMALL, ink, labels[row->state]);
+        text(s, 930, y + 10, 279, SMALL, bright, game_name(row->item));
+    }
+    if (queue_length > 8) {
+        snprintf(title, sizeof title, "%zu-%zu de %zu", first + 1,
+                 first + 8 < queue_length ? first + 8 : queue_length, queue_length);
+        right_text(s, 1210, 553, 375, SMALL, quiet, title);
+    }
+}
 static void draw_package_progress(const char *section, const char *game, const char *stage,
                                   const char *context, const char *volume, const char *rate,
                                   const char *eta, int percent, const char *cancel_label)
 {
+    if (queue_rows && queue_length) {
+        Surface s = begin_hud(section);
+        box(s, 42, 122, 725, 462, edge, shelf);
+        paragraph(s, 72, 155, 665, SUBTITLE, bright, game, 2);
+        text(s, 72, 260, 665, LABEL, gold, stage);
+        if (context && context[0]) paragraph(s, 72, 305, 665, SMALL, quiet, context, 2);
+        if (percent >= 0) {
+            if (percent > 100) percent = 100;
+            char label[24];
+            snprintf(label, sizeof label, "%d%%", percent);
+            if (volume) text(s, 72, 368, 515, BODY, bright, volume);
+            right_text(s, 737, 353, 145, SUBTITLE, gold, label);
+            rounded(s, 72, 410, 665, 24, tile);
+            int progress_width = percent * 665 / 100;
+            if (progress_width >= 16) rounded(s, 72, 410, progress_width, 24, gold);
+            else if (progress_width) fill(s, 77, 417, progress_width, 10, gold);
+            if (rate) text(s, 72, 466, 665, BODY, bright, rate);
+            if (eta) text(s, 72, 510, 665, BODY, bright, eta);
+        }
+        draw_queue_panel(s);
+        if (cancel_label) {
+            int x = 42;
+            key_hint(s, &x, "B", cancel_label, false);
+            if (!queue_running) key_hint(s, &x, "D-Pad", "Percorrer resultados", false);
+        }
+        framebufferEnd(&display);
+        return;
+    }
     Surface s = begin_hud(section);
     box(s, 42, 122, 1196, 462, edge, shelf);
     paragraph(s, 76, 155, 1120, SUBTITLE, bright, game, 2);
@@ -304,20 +361,20 @@ static void storage_row(Surface s, int y, InstStorage storage, const char *label
     right_text(s, 1192, y + 46, 225, BODY, bright, space);
 }
 
-static void content_check(Surface s, int x, const char *label, bool available, bool checked, bool focus)
+static void content_check(Surface s, int y, const char *label, bool available, bool checked, bool focus)
 {
     Color ink = available ? (checked ? gold : bright) : quiet;
-    box(s, x, 296, 207, 56, focus ? gold : edge, checked && available ? gold_tint : tile);
-    box(s, x + 12, 313, 21, 21, ink, checked && available ? gold : shelf);
+    box(s, 70, y, 654, 42, focus ? gold : edge, checked && available ? gold_tint : tile);
+    box(s, 84, y + 10, 21, 21, ink, checked && available ? gold : shelf);
     if (checked && available) {
-        fill(s, x + 17, 322, 6, 3, canvas);
-        fill(s, x + 21, 319, 8, 3, canvas);
+        fill(s, 89, y + 19, 6, 3, canvas);
+        fill(s, 93, y + 16, 8, 3, canvas);
     }
-    text(s, x + 43, 315, 154, SMALL, ink, label);
+    text(s, 118, y + 10, 582, SMALL, ink, label);
     if (!available) {
         int width = measure(SMALL, label);
-        if (width > 154) width = 154;
-        fill(s, x + 43, 326, width, 2, quiet);
+        if (width > 582) width = 582;
+        fill(s, 118, y + 21, width, 2, quiet);
     }
 }
 static void draw_details(Surface s, const Item *item, bool ready)
@@ -355,15 +412,15 @@ static void draw_details(Surface s, const Item *item, bool ready)
     char dlc_label[36];
     if (dlcs) snprintf(dlc_label, sizeof dlc_label, "DLCs (%zu)", dlcs);
     else snprintf(dlc_label, sizeof dlc_label, "DLCs");
-    content_check(s, 70, "Base", true, show_base, !ready && content_focus == 0);
-    content_check(s, 292, "Update", paired, show_update, !ready && content_focus == 1);
-    content_check(s, 514, dlc_label, dlcs != 0, show_dlc, !ready && content_focus == 2);
-    if (!ready) text(s, 70, 367, 650, SMALL, quiet, "Use ↑/↓ para escolher e X para marcar.");
-    fill(s, 70, 403, 654, 1, edge);
-    text(s, 70, 433, 342, BODY, quiet, ready ? "Tamanho conferido" : "Tamanho do download");
-    right_text(s, 724, 418, 345, SUBTITLE, bright, size);
+    content_check(s, 292, "Base", true, show_base, !ready && content_focus == 0);
+    content_check(s, 341, "Update", paired, show_update, !ready && content_focus == 1);
+    content_check(s, 390, dlc_label, dlcs != 0, show_dlc, !ready && content_focus == 2);
+    if (!ready) text(s, 70, 445, 650, SMALL, quiet, "Cima/baixo para escolher · X para marcar");
+    fill(s, 70, 479, 654, 1, edge);
+    text(s, 70, 498, 342, BODY, quiet, ready ? "Tamanho conferido" : "Tamanho do download");
+    right_text(s, 724, 488, 345, SUBTITLE, bright, size);
     if (item->requirement[0])
-        paragraph(s, 70, 491, 650, SMALL, quiet, item->requirement, 2);
+        text(s, 70, 544, 650, SMALL, quiet, item->requirement);
     storage_row(s, 299, INST_STORAGE_SD, "Cartão microSD");
     storage_row(s, 396, INST_STORAGE_NAND, "emuNAND/NAND");
     text(s, 800, 522, 412, SMALL, quiet, "Os downloads ficam no microSD.");
@@ -384,9 +441,9 @@ static void draw_catalog(Surface s, size_t server, size_t selected, const size_t
     if (matches || queue_count) {
         char queue[132];
         if (queue_count)
-            snprintf(queue, sizeof queue, "− Marcar  ·  ZR Iniciar fila (%zu)  ·  %s", queue_count,
+            snprintf(queue, sizeof queue, "L Marcar  ·  ZR Iniciar fila (%zu)  ·  %s", queue_count,
                      install_storage == INST_STORAGE_SD ? "microSD" : "emuNAND/NAND");
-        else snprintf(queue, sizeof queue, "− Marcar jogo para a fila");
+        else snprintf(queue, sizeof queue, "L Marcar jogo para a fila");
         text(s, 42, 142, 1196, SMALL, soft_gold, queue);
     }
     box(s, 42, 162, 1196, 433, edge, shelf);
@@ -402,9 +459,14 @@ static void draw_catalog(Surface s, size_t server, size_t selected, const size_t
     text(s, 76, 177, 224, SMALL, quiet, "Jogo");
     if (matches > ROWS) {
         char page[80];
-        snprintf(page, sizeof page, "←  Página %zu de %zu  →", selected / ROWS + 1,
+        snprintf(page, sizeof page, "Página %zu de %zu", selected / ROWS + 1,
                  (matches - 1) / ROWS + 1);
-        text(s, 302, 177, 470, SMALL, soft_gold, page);
+        int end = 323 + measure(SMALL, page) + 12;
+        for (int i = 0; i < 6; ++i) {
+            fill(s, 302 + i, 189 - i, 1, 1 + i * 2, gold);
+            fill(s, end + 5 - i, 189 - i, 1, 1 + i * 2, gold);
+        }
+        text(s, 323, 177, 450, SMALL, soft_gold, page);
     }
     text(s, 805, 177, 170, SMALL, quiet, "Formato");
     text(s, 945, 177, 120, SMALL, quiet, "Update");
@@ -451,7 +513,7 @@ static void draw_hud(size_t server, size_t selected, const size_t *visible, size
         key_hint(s, &x, "Y", "Carregar", !matches && (local_catalog_mode || sources[server][0]));
         if (!local_catalog_mode) key_hint(s, &x, "X", "Editar URL", !matches && !sources[server][0]);
         key_hint(s, &x, "R", "Fonte", false);
-        if (matches || *filter) key_hint(s, &x, "L", "Buscar", false);
+        if (matches || *filter) key_hint(s, &x, "-", "Buscar", false);
         key_hint(s, &x, "ZL", "Instalados", false);
     }
     x = 1122;

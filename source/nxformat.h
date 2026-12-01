@@ -55,6 +55,8 @@ bool nxf_parse_cnmt(const uint8_t *data, size_t len, NxfCnmt *out);
 bool nxf_cnmt_content_id(const uint8_t *data, size_t len, const NxfCnmt *meta,
                          uint32_t index, uint8_t id[16]);
 
+bool nxf_cnmt_optional_delta(const uint8_t *data, size_t len, const NxfCnmt *meta, uint32_t index);
+
 /* Monta o blob que vai para ncmContentMetaDatabaseSet. Devolve o tamanho
  * ou 0 em caso de erro. */
 size_t nxf_build_install_meta(const uint8_t *data, size_t len, const NxfCnmt *meta,

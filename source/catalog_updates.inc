@@ -216,7 +216,7 @@ static void remember_installed(const Item *item, const InstResult *result)
     remove(temp);
 }
 
-static bool download_selected(const Item *base)
+static bool prepare_selection(const Item *base)
 {
     const Item *update = base->update_index < count ? &items[base->update_index] : NULL;
     pending_count = 0;
@@ -250,8 +250,14 @@ static bool download_selected(const Item *base)
         snprintf(status, sizeof status, "Selecione a base ou instale-a antes dos complementos.");
         return false;
     }
-    if (title_package(base->file) && !preflight_download(plan, pending_count)) return false;
+    return true;
+}
+
+static bool download_selected(const Item *base)
+{
+    if (!prepare_selection(base)) return false;
+    if (title_package(base->file) && !preflight_download(pending_packages, pending_count)) return false;
     for (size_t i = 0; i < pending_count; ++i)
-        if (!download(plan[i])) return false;
+        if (!download(pending_packages[i])) return false;
     return true;
 }

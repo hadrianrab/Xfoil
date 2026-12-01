@@ -225,7 +225,7 @@ static void write_file(const char *path, const uint8_t *d, size_t n, size_t pad_
 {
     FILE *f = fopen(path, "wb"); for (size_t i = 0; i < pad_front; ++i) fputc(0, f); fwrite(d, 1, n, f); fclose(f);
 }
-typedef struct { uint64_t id; uint8_t type; uint32_t version; bool tickets, xci, drop_last_nca, corrupt_nca, ghost_content, nsz; } Spec;
+typedef struct { uint64_t id; uint8_t type; uint32_t version; bool tickets, xci, drop_last_nca, corrupt_nca, ghost_content, nsz, ghost_delta; } Spec;
 
 static void compress_nca(PFile *entry)
 {
@@ -268,7 +268,9 @@ static void make_package(const char *path, const Spec *sp)
     size_t o = 0x20 + ext;
     for (int i = 0; i < contents; ++i) {
         uint8_t ghost[16]; memset(ghost, 0xEE, 16);
-        memcpy(cnmt + o + 0x20, i < 2 ? ids[i] : ghost, 16); p32(cnmt + o + 0x30, (uint32_t)nca_size + (sp->nsz ? 0 : i * 100)); o += 0x38;
+        memcpy(cnmt + o + 0x20, i < 2 ? ids[i] : ghost, 16); p32(cnmt + o + 0x30, (uint32_t)nca_size + (sp->nsz ? 0 : i * 100));
+        if (i == 2 && sp->ghost_delta) cnmt[o + 0x36] = 6;
+        o += 0x38;
     }
     size_t cnmt_len = o + 0x20;
     uint8_t cnmt_nca[600]; for (size_t k = 0; k < sizeof cnmt_nca; ++k) cnmt_nca[k] = (uint8_t)(k + salt);
@@ -336,6 +338,12 @@ int main(void)
     make_package(path, &(Spec){ app | 0x800, NXF_META_PATCH, 0x20000, false, false }); CHECK(run(path, NULL, &res));
     CHECK(apps[0].n == 2 && db_count == 3);
 
+    make_package(path, &(Spec){ .id = app | 0x800, .type = NXF_META_PATCH,
+                                .version = 0x30000, .ghost_content = true, .ghost_delta = true, .nsz = true });
+    CHECK(run(path, NULL, &res) && res.version == 0x30000);
+    make_package(path, &(Spec){ .id = app | 0x800, .type = NXF_META_PATCH,
+                                .version = 0x40000, .ghost_content = true });
+    CHECK(!run(path, "incompleto", &res));
     /* 4. NCA corrompido: hash não confere, rollback total */
     reset(); make_package(path, &(Spec){ app, NXF_META_APPLICATION, 0, true, false, false, true }); CHECK(!run(path, "corrompido", &res));
     CHECK(stored_count == 0 && db_count == 0 && tickets_imported == 0);

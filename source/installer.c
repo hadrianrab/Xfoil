@@ -404,14 +404,22 @@ static bool run_install(Ctx *c, FILE *file, NxfPackage *pkg, MetaItem *metas,
         if (!nxf_parse_cnmt(item->data, item->length, &item->meta))
             return fail(c, "CNMT inválido ou de tipo não suportado (só jogo, update e DLC).", 0);
         for (uint32_t k = 0; k < item->meta.content_count; ++k) {
+            if (nxf_cnmt_optional_delta(item->data, item->length, &item->meta, k)) continue;
             uint8_t id[16];
             NcmContentId content;
             bool present = false;
             if (!nxf_cnmt_content_id(item->data, item->length, &item->meta, k, id))
                 return fail(c, "CNMT com lista de conteúdos truncada.", 0);
             memcpy(content.c, id, sizeof content.c);
-            if (R_FAILED(ncmContentStorageHas(&c->cs, &present, &content)) || !present)
-                return fail(c, "O pacote está incompleto: falta um NCA citado no CNMT.", 0);
+            rc = ncmContentStorageHas(&c->cs, &present, &content);
+            if (R_FAILED(rc)) return fail(c, "Falha ao consultar o NCA no destino", rc);
+            if (!present) {
+                char id_hex[33], message[120];
+                for (size_t byte = 0; byte < sizeof id; ++byte)
+                    snprintf(id_hex + byte * 2, 3, "%02x", id[byte]);
+                snprintf(message, sizeof message, "Pacote incompleto: falta o NCA %s citado no CNMT.", id_hex);
+                return fail(c, message, 0);
+            }
         }
     }
     for (uint32_t i = 0; i < cnmts; ++i) { /* 3. update/DLC exigem a base */

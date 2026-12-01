@@ -15,7 +15,7 @@
 #include "installer.h"
 
 #define DATA "sdmc:/switch/xfoil"
-#define APP_VERSION "0.7.0"
+#define APP_VERSION "0.7.5"
 #define DOWNLOADS DATA "/downloads"
 #define URL_CAP 1024
 #define MAX_REMOTE_ITEMS 8000
@@ -81,6 +81,10 @@ static const Item **pending_packages;
 static size_t pending_count;
 static size_t queue_count, queue_next;
 static bool user_cancelled, selection_satisfied, queue_running;
+typedef enum { QUEUE_WAITING, QUEUE_DOWNLOAD, QUEUE_INSTALL, QUEUE_DONE, QUEUE_ERROR, QUEUE_PAUSED } QueueState;
+typedef struct { Item *item; QueueState state; char error[160]; } QueueRow;
+static QueueRow *queue_rows;
+static size_t queue_length, queue_current, queue_done, queue_errors;
 static bool belongs_dlc(const Item *base, const Item *addon);
 
 static const char *game_name(const Item *item);
@@ -736,7 +740,10 @@ static void load_catalog(const char *source)
         Item *replacement = NULL;
         size_t valid_count = 0, capacity = 0, failed_pages = 0;
         for (size_t i = 0; i < local_catalog_count; ++i) {
-            char page[256];
+            char page[256], progress_text[96];
+            snprintf(progress_text, sizeof progress_text, "%zu de %zu listas lidas", i, local_catalog_count);
+            draw_package_progress("Biblioteca", "Carregando catálogo local", "Lendo listas", NULL,
+                                  progress_text, NULL, NULL, (int)(100 * i / local_catalog_count), NULL);
             int length = snprintf(page, sizeof page, "%s/%s", local_catalog_dir, local_catalogs[i].file);
             if (length < 0 || (size_t)length >= sizeof page ||
                 !append_local_page(page, &replacement, &valid_count, &capacity))
@@ -827,7 +834,7 @@ static void load_catalog(const char *source)
     }
 }
 
-static bool verify_file(const char *path, const Item *item)
+static bool verify_file(const char *path, const Item *item, const char *stage)
 {
     FILE *file = fopen(path, "rb");
     if (!file) return false;
@@ -837,12 +844,34 @@ static bool verify_file(const char *path, const Item *item)
     Md5Context md5_context;
     if (item->md5) md5_init(&md5_context);
     else sha256ContextCreate(&context);
+    char transfer[64], expected[32];
+    transfer_context(item, transfer);
+    human_size(expected, sizeof expected, (double)item->size, false);
+    draw_package_progress("Verificação", game_name(item), stage, transfer, "Lendo arquivo no microSD",
+                          NULL, NULL, 0, "Cancelar verificação");
+    u64 last_draw = armTicksToNs(armGetSystemTick());
     curl_off_t total = 0;
     size_t bytes;
     while ((bytes = fread(buffer, 1, sizeof buffer, file)) != 0) {
         if (item->md5) md5_update(&md5_context, buffer, bytes);
         else sha256ContextUpdate(&context, buffer, bytes);
         total += bytes;
+        u64 now = armTicksToNs(armGetSystemTick());
+        if (now - last_draw >= 150000000ull || total == item->size) {
+            padUpdate(&pad);
+            if (padGetButtonsDown(&pad) & HidNpadButton_B) user_cancelled = true;
+            if (user_cancelled || !appletMainLoop()) {
+                fclose(file);
+                return false;
+            }
+            char read[32], volume[85];
+            human_size(read, sizeof read, (double)total, false);
+            snprintf(volume, sizeof volume, "%s de %s verificados", read, expected);
+            int percent = total >= item->size ? 100 : (int)(100.0 * total / item->size);
+            draw_package_progress("Verificação", game_name(item), stage, transfer, volume,
+                                  NULL, NULL, percent, "Cancelar verificação");
+            last_draw = now;
+        }
     }
     bool valid = !ferror(file) && total == item->size;
     fclose(file);
@@ -878,7 +907,25 @@ static void download_paths(const Item *item, char final[256], char partial[256])
     snprintf(partial, 256, DOWNLOADS "/%s-%s%s.part", item->md5 ? "md5" : "sha256",
              item->hash, item->size > UINT32_MAX ? ".big" : "");
 }
-static bool download(const Item *item)
+typedef struct { bool restore, previous, media; } SleepGuard;
+
+static SleepGuard prevent_auto_sleep(void)
+{
+    SleepGuard guard = {0};
+    if (R_SUCCEEDED(appletIsAutoSleepDisabled(&guard.previous)) &&
+        R_SUCCEEDED(appletSetAutoSleepDisabled(true)))
+        guard.restore = true;
+    else
+        guard.media = R_SUCCEEDED(appletSetMediaPlaybackState(true));
+    return guard;
+}
+
+static void restore_auto_sleep(SleepGuard guard)
+{
+    if (guard.restore) appletSetAutoSleepDisabled(guard.previous);
+    if (guard.media) appletSetMediaPlaybackState(false);
+}
+static bool download_file(const Item *item)
 {
     char final[256], partial[256];
     download_paths(item, final, partial);
@@ -887,10 +934,10 @@ static bool download(const Item *item)
     transfer_context(item, context);
     struct stat info;
     if (!stat(final, &info)) {
-        draw_package_progress("Download", game_name(item), "Verificando arquivo", context, NULL, NULL, NULL, -1, NULL);
-        bool valid = verify_file(final, item);
+        bool valid = verify_file(final, item, "Verificando arquivo");
         snprintf(status, sizeof status, "%s", valid ?
-                 "O arquivo ja foi baixado e conferido." : "Ja existe outro arquivo com este nome.");
+                 "O arquivo já foi baixado e conferido." : user_cancelled ?
+                 "Verificação cancelada. O arquivo foi mantido." : "O arquivo existente não confere com o catálogo.");
         return valid;
     }
     curl_off_t offset = stat(partial, &info) == 0 ? info.st_size : 0;
@@ -949,10 +996,13 @@ static bool download(const Item *item)
             return false;
         }
     }
-    draw_package_progress("Download", game_name(item), "Conferindo checksum", context, NULL, NULL, NULL, -1, NULL);
-    if (!verify_file(partial, item)) {
-        remove(partial);
-        snprintf(status, sizeof status, "Checksum ou tamanho divergente. Arquivo descartado.");
+    if (!verify_file(partial, item, "Conferindo checksum")) {
+        if (user_cancelled || !appletMainLoop()) {
+            snprintf(status, sizeof status, "Verificação cancelada. O arquivo parcial foi mantido.");
+        } else {
+            remove(partial);
+            snprintf(status, sizeof status, "Checksum ou tamanho divergente. Arquivo descartado.");
+        }
     } else if (rename(partial, final)) {
         snprintf(status, sizeof status, "Arquivo conferido. Falha ao renomear o parcial.");
     } else {
@@ -962,6 +1012,14 @@ static bool download(const Item *item)
     return false;
 }
 
+static bool download(const Item *item)
+{
+    if (queue_running) return download_file(item);
+    SleepGuard guard = prevent_auto_sleep();
+    bool ok = download_file(item);
+    restore_auto_sleep(guard);
+    return ok;
+}
 static void refresh_install_space(void)
 {
     for (int i = INST_STORAGE_SD; i <= INST_STORAGE_NAND; ++i) {
@@ -1143,49 +1201,131 @@ static bool install_selected(void)
     return true;
 }
 
+static void log_queue_failure(FILE *log, const Item *package, const char *stage)
+{
+    if (!log) return;
+    fprintf(log, "%s | %s | %s\n", package->file, stage, status);
+    fflush(log);
+}
+
+static bool process_queue_game(QueueRow *row, FILE *log)
+{
+    if (!prepare_selection(row->item)) {
+        if (!selection_satisfied) log_queue_failure(log, row->item, "Selecionar conteúdo");
+        return selection_satisfied;
+    }
+    const Item **plan = pending_packages;
+    size_t length = pending_count;
+    bool complete = true;
+    for (size_t i = 0; i < length && appletMainLoop() && !user_cancelled; ++i) {
+        const Item *package = plan[i];
+        const char *kind = package->addon ? "DLC" : package->update ? "Update" : "Base";
+        row->state = QUEUE_DOWNLOAD;
+        const char *failure = "Verificar espaço";
+        bool ok = preflight_download(&package, 1);
+        if (ok) {
+            failure = "Baixar e conferir";
+            ok = download(package);
+        }
+        if (ok) {
+            row->state = QUEUE_INSTALL;
+            failure = "Instalar";
+            pending_packages = &package;
+            pending_count = 1;
+            ok = install_selected();
+            pending_packages = plan;
+            pending_count = length;
+        }
+        if (!ok) {
+            if (user_cancelled || !appletMainLoop()) break;
+            if (complete)
+                snprintf(row->error, sizeof row->error, "%s · %s: %.104s", kind, failure, status);
+            log_queue_failure(log, package, failure);
+            complete = false;
+            if (!package->addon && !package->update) break;
+        }
+    }
+    if (!complete && row->error[0]) snprintf(status, sizeof status, "%s", row->error);
+    return complete;
+}
+static int compare_queue_order(const void *left, const void *right)
+{
+    const QueueRow *a = left, *b = right;
+    return (a->item->queue_order > b->item->queue_order) -
+           (a->item->queue_order < b->item->queue_order);
+}
+
 static void run_queue(void)
 {
-    size_t completed = 0, failed = 0, last = 0;
-    char error[110] = "";
+    queue_rows = calloc(queue_count, sizeof *queue_rows);
+    if (!queue_rows) {
+        snprintf(status, sizeof status, "Memória insuficiente para abrir a fila.");
+        return;
+    }
+    queue_length = queue_current = queue_done = queue_errors = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (items[i].queue_order) queue_rows[queue_length++].item = &items[i];
+    qsort(queue_rows, queue_length, sizeof *queue_rows, compare_queue_order);
     include_base = include_update = include_dlc = true;
     queue_running = true;
     user_cancelled = false;
-    while (appletMainLoop() && !user_cancelled) {
-        Item *next = NULL;
-        for (size_t i = 0; i < count; ++i) {
-            Item *item = &items[i];
-            if (item->queue_order > last && (!next || item->queue_order < next->queue_order))
-                next = item;
-        }
-        if (!next) break;
-        last = next->queue_order;
+    SleepGuard guard = prevent_auto_sleep();
+    FILE *log = fopen(DATA "/diagnostico-fila.txt", "w");
+    for (size_t i = 0; i < queue_length && appletMainLoop(); ++i) {
+        queue_current = i;
+        QueueRow *row = &queue_rows[i];
+        Item *item = row->item;
         padUpdate(&pad);
         if (padGetButtonsDown(&pad) & HidNpadButton_B) {
             user_cancelled = true;
+            row->state = QUEUE_PAUSED;
             break;
         }
-        bool downloaded = download_selected(next);
-        bool ok = downloaded ? install_selected() : selection_satisfied;
-        if (user_cancelled || !appletMainLoop()) break;
+        row->state = QUEUE_DOWNLOAD;
+        draw_package_progress("Fila", game_name(item), "Preparando download", NULL,
+                              NULL, NULL, NULL, -1, "Pausar fila");
+        bool ok = process_queue_game(row, log);
+        if (user_cancelled || !appletMainLoop()) {
+            row->state = QUEUE_PAUSED;
+            break;
+        }
         if (ok) {
-            ++completed;
-            next->queue_order = 0;
+            row->state = QUEUE_DONE;
+            ++queue_done;
+            item->queue_order = 0;
             --queue_count;
         } else {
-            ++failed;
-            snprintf(error, sizeof error, "%.20s · %.83s", game_name(next), status);
+            row->state = QUEUE_ERROR;
+            snprintf(row->error, sizeof row->error, "%s", status);
+            ++queue_errors;
         }
     }
-    if (user_cancelled)
-        snprintf(status, sizeof status, "Fila pausada. %zu concluído(s), %zu falha(s), %zu na fila.",
-                 completed, failed, queue_count);
-    else if (failed)
-        snprintf(status, sizeof status, "Fila: %zu concluído(s), %zu falha(s). %s", completed, failed, error);
-    else
-        snprintf(status, sizeof status, "Fila concluída. %zu jogo(s) processado(s).", completed);
-    user_cancelled = false;
+    if (log) fclose(log);
+    restore_auto_sleep(guard);
     queue_running = false;
+    bool paused = user_cancelled;
+    user_cancelled = false;
     if (!queue_count) queue_next = 0;
+    snprintf(status, sizeof status, "%s %zu instalado(s) · %zu erro(s) · %zu na fila.",
+             paused ? "Fila pausada." : "Fila finalizada.", queue_done, queue_errors, queue_count);
+    char summary[160];
+    snprintf(summary, sizeof summary, "%s", status);
+    while (appletMainLoop()) {
+        const char *detail = queue_rows[queue_current].state == QUEUE_ERROR ?
+                             queue_rows[queue_current].error : summary;
+        draw_package_progress("Resumo da fila", game_name(queue_rows[queue_current].item),
+                              paused ? "Fila pausada" : "Fila finalizada", detail,
+                              NULL, NULL, NULL, -1, "Voltar ao catálogo");
+        padUpdate(&pad);
+        u64 buttons = padGetButtonsDown(&pad);
+        if (buttons & (HidNpadButton_B | HidNpadButton_A)) break;
+        if ((buttons & HidNpadButton_AnyUp) && queue_current) --queue_current;
+        if ((buttons & HidNpadButton_AnyDown) && queue_current + 1 < queue_length) ++queue_current;
+        svcSleepThread(16000000);
+    }
+    free(queue_rows);
+    queue_rows = NULL;
+    queue_length = 0;
 }
 static bool keyboard(char *text, size_t size, const char *prompt)
 {
@@ -1460,7 +1600,7 @@ int main(void)
                 if (ready) refresh_install_space();
             }
         } else if (!confirm) {
-            if ((buttons & HidNpadButton_Minus) && matches && title_package(items[visible[selected]].file)) {
+            if ((buttons & HidNpadButton_L) && matches && title_package(items[visible[selected]].file)) {
                 Item *item = &items[visible[selected]];
                 if (item->queue_order) {
                     item->queue_order = 0;
@@ -1521,7 +1661,7 @@ int main(void)
                 refresh_install_space();
                 status[0] = 0;
             }
-            if ((buttons & HidNpadButton_L) && keyboard(filter, sizeof filter, "Buscar jogo ou arquivo"))
+            if ((buttons & HidNpadButton_Minus) && keyboard(filter, sizeof filter, "Buscar jogo ou arquivo"))
                 refresh_matches = true;
             if (buttons & HidNpadButton_X) {
                 bool was_local = local_catalog_mode;

@@ -1,4 +1,4 @@
-Xfoil 0.7.0
+Xfoil 0.7.5
 
 Copie a pasta switch para a raiz do microSD e abra o Xfoil no Homebrew Menu.
 O Xfoil usa a configuração de catálogo que já estiver em switch/xfoil.
@@ -13,10 +13,20 @@ validadas em um Switch físico. Veja ESTADO-INSTALADOR.md.
 
 Loja privada: selecione uma fonte HTTPS e pressione X para configurar a URL que termina em /api/catalog. Use Y para entrar com a conta da loja. A sessão fica em memória e o app guarda a URL da fonte.
 
-Catálogo local: coloque o índice e as listas em switch/xfoil/catalogos. Y carrega toda a biblioteca, L busca em todas as listas e esquerda/direita troca de página. O app aceita a organização antiga na raiz de switch/xfoil.
+Catálogo local: coloque o índice e as listas em switch/xfoil/catalogos. Y carrega toda a biblioteca, − busca em todas as listas e esquerda/direita troca de página. O app aceita a organização antiga na raiz de switch/xfoil.
 
 Quando há update vinculado, a opção padrão é Base + update. X alterna para Só a base. O destino interno aparece como emuNAND/NAND.
 
 Nos detalhes, use cima/baixo para escolher Base, Update ou DLCs e X para marcar ou desmarcar. As opções disponíveis vêm marcadas.
 
-Fila: use − no catálogo para marcar jogos e ZR para iniciar. A fila usa o destino selecionado e inclui base, update e DLCs disponíveis. B pausa. Falhas ficam marcadas para nova tentativa e os próximos jogos continuam.
+Fila: use L no catálogo para marcar jogos e ZR para iniciar. A fila usa o destino selecionado e inclui base, update e DLCs disponíveis. B pausa. Falhas ficam marcadas para nova tentativa e os próximos jogos continuam.
+
+No catálogo, L marca ou desmarca jogos para a fila e o botão de menos (-) abre a busca.
+
+Durante downloads e ao processar a fila, o Xfoil solicita ao sistema que mantenha o console ativo e restaura a suspensão automática ao terminar. A fila tem um painel lateral com estados e um resumo navegável ao final.
+
+A seleção de conteúdo é vertical. O Xfoil exibe o progresso da conferência dos arquivos e do checksum. A fila processa um pacote por vez e grava falhas da execução em switch/xfoil/diagnostico-fila.txt.
+
+Corrige a leitura de NSZ cuja tabela NCZ ultrapassa 64 seções. Os testes de PC cobrem 704 seções em modo sólido e 1024 no modo em blocos.
+
+Updates com fragmentos delta opcionais omitidos podem ser instalados quando todos os NCAs obrigatórios estiverem disponíveis. Se faltar um NCA obrigatório, o Xfoil informa seu ID.

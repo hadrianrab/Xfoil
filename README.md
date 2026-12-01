@@ -6,7 +6,7 @@ O catálogo pode vir de uma URL HTTPS ou de listas locais paginadas.
 Extraia a pasta `switch` do ZIP na raiz do microSD e abra Xfoil pelo
 Homebrew Menu. Para o catálogo local, coloque `catalogo-index.json` e os
 arquivos JSON referenciados no índice em `switch/xfoil/catalogos/`. Pressione Y
-para juntar todas as listas em uma só; a busca L consulta todos os jogos.
+para juntar todas as listas em uma só; a busca com − consulta todos os jogos.
 R alterna entre o catálogo local unificado e os servidores configurados.
 Segure para cima ou para baixo para percorrer os resultados continuamente.
 
@@ -56,6 +56,8 @@ o Xfoil baixa a base e depois o update, conferindo cada arquivo. Para o
 Zelda BOTW, a lista local atual contém somente o NSP `UPDATE 1.6`; ela não
 contém a base v0.
 
-Catálogo local: coloque o índice e as listas em switch/xfoil/catalogos. Y carrega toda a biblioteca, L busca em todas as listas e esquerda/direita troca de página. O app aceita a organização antiga na raiz de switch/xfoil.
+Catálogo local: coloque o índice e as listas em switch/xfoil/catalogos. Y carrega toda a biblioteca, − busca em todas as listas e esquerda/direita troca de página. O app aceita a organização antiga na raiz de switch/xfoil.
 
 Quando há update vinculado, a opção padrão é Base + update. X alterna para Só a base. O destino interno aparece como emuNAND/NAND.
+
+No catálogo, L marca ou desmarca jogos para a fila e o botão de menos (-) abre a busca.

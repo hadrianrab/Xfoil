@@ -5,7 +5,7 @@
 #include <switch.h>
 #include <zstd.h>
 
-enum { NCA_HEADER = 0x4000, SECTION_LIMIT = 64, INPUT_SIZE = 64 * 1024, MAX_BLOCK_EXP = 24 };
+enum { NCA_HEADER = 0x4000, SECTION_LIMIT = 262144, INPUT_SIZE = 64 * 1024, MAX_BLOCK_EXP = 24 };
 
 typedef struct {
     uint64_t end, type;
@@ -14,7 +14,7 @@ typedef struct {
 
 struct NczReader {
     FILE *file;
-    Section sections[SECTION_LIMIT + 1];
+    Section *sections;
     unsigned section, section_count;
     uint64_t remaining, position, total;
     ZSTD_DCtx *zstd;
@@ -48,7 +48,10 @@ static bool read_sections(NczReader *r)
     if (!read_raw(r, r->header, sizeof r->header) || !read_raw(r, raw, 16) ||
         memcmp(raw, "NCZSECTN", 8)) return false;
     uint64_t count = le(raw + 8, 8);
-    if (!count || count > SECTION_LIMIT) return false;
+    if (!count || count > SECTION_LIMIT || r->remaining < 8 ||
+        count > (r->remaining - 8) / sizeof raw) return false;
+    r->sections = calloc((size_t)count + 1, sizeof *r->sections);
+    if (!r->sections) return false;
     uint64_t end = NCA_HEADER;
     for (uint64_t i = 0; i < count; ++i) {
         if (!read_raw(r, raw, sizeof raw)) return false;
@@ -228,6 +231,7 @@ void ncz_close(NczReader *r)
 {
     if (!r) return;
     ZSTD_freeDCtx(r->zstd);
+    free(r->sections);
     free(r->sizes);
     free(r->block);
     free(r->compressed);

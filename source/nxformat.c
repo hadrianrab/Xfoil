@@ -229,20 +229,31 @@ bool nxf_cnmt_content_id(const uint8_t *data, size_t len, const NxfCnmt *meta,
     return true;
 }
 
+bool nxf_cnmt_optional_delta(const uint8_t *data, size_t len, const NxfCnmt *meta, uint32_t index)
+{
+    if (meta->type != NXF_META_PATCH || index >= meta->content_count) return false;
+    size_t offset = NXF_CNMT_HEADER_SIZE + meta->ext_size + (size_t)index * NXF_PACKED_INFO_SIZE;
+    const size_t content_type = 0x20 + 0x16;
+    return offset + content_type < len && data[offset + content_type] == 6;
+}
 size_t nxf_build_install_meta(const uint8_t *data, size_t len, const NxfCnmt *meta,
                               const uint8_t cnmt_nca_id[16], uint64_t cnmt_nca_size,
                               uint8_t *out, size_t cap)
 {
     size_t ext = meta->ext_size, records = NXF_CNMT_HEADER_SIZE + ext;
     size_t meta_infos = (size_t)meta->meta_count * 0x10;
+    uint32_t included = meta->content_count;
+    for (uint32_t i = 0; i < meta->content_count; ++i)
+        if (nxf_cnmt_optional_delta(data, len, meta, i)) --included;
+    if (!included || included >= UINT16_MAX) return 0;
     size_t need = 8 + ext + NXF_CONTENT_INFO_SIZE +
-                  (size_t)meta->content_count * NXF_CONTENT_INFO_SIZE + meta_infos +
+                  (size_t)included * NXF_CONTENT_INFO_SIZE + meta_infos +
                   meta->ext_data_size;
     size_t info_offset = records + (size_t)meta->content_count * NXF_PACKED_INFO_SIZE;
     if (cnmt_nca_size >= (1ULL << 40) || need > cap || info_offset + meta_infos + meta->ext_data_size > len) return 0;
     size_t o = 0;
     w16(out, meta->ext_size);
-    w16(out + 2, (uint16_t)(meta->content_count + 1)); /* +1: o próprio NCA do CNMT */
+    w16(out + 2, (uint16_t)(included + 1)); /* +1: o próprio NCA do CNMT */
     w16(out + 4, meta->meta_count);
     out[6] = meta->attributes;
     out[7] = 0;
@@ -256,6 +267,7 @@ size_t nxf_build_install_meta(const uint8_t *data, size_t len, const NxfCnmt *me
     out[o + 23] = 0; /* id_offset */
     o += NXF_CONTENT_INFO_SIZE;
     for (uint32_t i = 0; i < meta->content_count; ++i) {
+        if (nxf_cnmt_optional_delta(data, len, meta, i)) continue;
         memcpy(out + o, data + records + (size_t)i * NXF_PACKED_INFO_SIZE + 0x20,
                NXF_CONTENT_INFO_SIZE);
         o += NXF_CONTENT_INFO_SIZE;
