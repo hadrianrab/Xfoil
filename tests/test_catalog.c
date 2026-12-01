@@ -15,7 +15,7 @@
 typedef struct {
     char title[97], game[97], file[97], install_group[65], install_role[12], hash[65];
     bool md5, update, addon, version_known;
-    uint64_t title_id;
+    uint64_t title_id, size;
     uint32_t version;
     size_t update_index;
     char match_name[97];
@@ -28,13 +28,16 @@ static Item fixtures[] = {
     { .title = "Game [01006F900BF8E800][v65536]", .file = "old.nsp" },
     { .title = "Game [01006F900BF8E800][v131072]", .file = "new.nsp" },
     { .title = "Game [010077700BF8E800][v196608]", .file = "unrelated.nsp" },
-    { .title = "Game [DLC]", .file = "dlc.nsp" },
+    { .title = "Game [01006F900BF8F001][DLC]", .file = "dlc.nsp", .size = 20 },
     { .title = "Patch Quest", .file = "patch-quest.nsp" }
 };
 static Item *items = fixtures;
 static size_t count = sizeof fixtures / sizeof fixtures[0];
 static bool installer_ready = true, include_update, base_installed, update_installed;
-static const Item *pending_packages[2];
+static const Item **pending_packages;
+static size_t pending_count;
+static bool selection_satisfied;
+static bool include_base = true, include_dlc = false;
 static char status[160];
 
 static bool title_package(const char *path) { return strstr(path, ".nsp") != NULL; }
@@ -56,6 +59,7 @@ static bool download(const Item *item) { assert(item); ++downloads; return true;
 int main(void)
 {
     (void)remember_installed;
+    (void)find_download_pair;
     link_catalog_updates();
     assert(!items[0].update && items[1].update && items[0].update_index == 1);
     assert(items[2].version_known && !items[2].update);
@@ -71,6 +75,13 @@ int main(void)
     assert(download_selected(&items[2]) && downloads == 4 && pending_packages[0] == &items[4]);
     update_installed = true;
     assert(!download_selected(&items[2]) && downloads == 4);
+    assert(belongs_dlc(&items[2], &items[6]) && !belongs_dlc(&items[0], &items[6]));
+    include_dlc = true;
+    assert(download_selected(&items[2]) && pending_count == 1 && pending_packages[0] == &items[6]);
+    base_installed = false;
+    include_base = false;
+    assert(!download_selected(&items[2]));
+    free(pending_packages);
     puts("OK: vínculo de bases e updates, opção de instalação e conteúdo existente");
     return 0;
 }

@@ -1,4 +1,4 @@
-Xfoil 0.6.0-dev.6
+Xfoil 0.7.0
 
 Copie a pasta switch para a raiz do microSD e abra o Xfoil no Homebrew Menu.
 O Xfoil usa a configuração de catálogo que já estiver em switch/xfoil.
@@ -14,3 +14,9 @@ validadas em um Switch físico. Veja ESTADO-INSTALADOR.md.
 Loja privada: selecione uma fonte HTTPS e pressione X para configurar a URL que termina em /api/catalog. Use Y para entrar com a conta da loja. A sessão fica em memória e o app guarda a URL da fonte.
 
 Catálogo local: coloque o índice e as listas em switch/xfoil/catalogos. Y carrega toda a biblioteca, L busca em todas as listas e esquerda/direita troca de página. O app aceita a organização antiga na raiz de switch/xfoil.
+
+Quando há update vinculado, a opção padrão é Base + update. X alterna para Só a base. O destino interno aparece como emuNAND/NAND.
+
+Nos detalhes, use cima/baixo para escolher Base, Update ou DLCs e X para marcar ou desmarcar. As opções disponíveis vêm marcadas.
+
+Fila: use − no catálogo para marcar jogos e ZR para iniciar. A fila usa o destino selecionado e inclui base, update e DLCs disponíveis. B pausa. Falhas ficam marcadas para nova tentativa e os próximos jogos continuam.

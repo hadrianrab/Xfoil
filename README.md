@@ -1,4 +1,4 @@
-# Xfoil 0.6.0-dev.6
+# Xfoil 0.6.0-dev.7
 
 Homebrew para Nintendo Switch com interface escura e destaque amarelo.
 O catálogo pode vir de uma URL HTTPS ou de listas locais paginadas.
@@ -57,3 +57,5 @@ Zelda BOTW, a lista local atual contém somente o NSP `UPDATE 1.6`; ela não
 contém a base v0.
 
 Catálogo local: coloque o índice e as listas em switch/xfoil/catalogos. Y carrega toda a biblioteca, L busca em todas as listas e esquerda/direita troca de página. O app aceita a organização antiga na raiz de switch/xfoil.
+
+Quando há update vinculado, a opção padrão é Base + update. X alterna para Só a base. O destino interno aparece como emuNAND/NAND.

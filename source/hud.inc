@@ -304,14 +304,45 @@ static void storage_row(Surface s, int y, InstStorage storage, const char *label
     right_text(s, 1192, y + 46, 225, BODY, bright, space);
 }
 
+static void content_check(Surface s, int x, const char *label, bool available, bool checked, bool focus)
+{
+    Color ink = available ? (checked ? gold : bright) : quiet;
+    box(s, x, 296, 207, 56, focus ? gold : edge, checked && available ? gold_tint : tile);
+    box(s, x + 12, 313, 21, 21, ink, checked && available ? gold : shelf);
+    if (checked && available) {
+        fill(s, x + 17, 322, 6, 3, canvas);
+        fill(s, x + 21, 319, 8, 3, canvas);
+    }
+    text(s, x + 43, 315, 154, SMALL, ink, label);
+    if (!available) {
+        int width = measure(SMALL, label);
+        if (width > 154) width = 154;
+        fill(s, x + 43, 326, width, 2, quiet);
+    }
+}
 static void draw_details(Surface s, const Item *item, bool ready)
 {
     const Item *base, *update;
     bool paired = find_download_pair(item, &base, &update);
-    bool show_update = update && (ready ? pending_packages[0] == update ||
-                                  pending_packages[1] == update : include_update);
-    bool show_base = !ready || pending_packages[0] == base;
-    double bytes = (show_base ? (double)base->size : 0) + (show_update ? (double)update->size : 0);
+    bool show_base = include_base, show_update = paired && include_update;
+    size_t dlcs = 0;
+    double dlc_bytes = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (belongs_dlc(base, &items[i])) { ++dlcs; dlc_bytes += (double)items[i].size; }
+    bool show_dlc = dlcs && include_dlc;
+    double bytes = (show_base ? (double)base->size : 0) +
+                   (show_update ? (double)update->size : 0) + (show_dlc ? dlc_bytes : 0);
+    if (ready) {
+        bytes = 0;
+        show_base = show_update = show_dlc = false;
+        for (size_t i = 0; i < pending_count; ++i) {
+            const Item *item = pending_packages[i];
+            bytes += (double)item->size;
+            if (item == base) show_base = true;
+            else if (item == update) show_update = true;
+            else show_dlc = true;
+        }
+    }
     char size[48];
     human_size(size, sizeof size, bytes, false);
 
@@ -321,23 +352,20 @@ static void draw_details(Surface s, const Item *item, bool ready)
     text(s, 70, 251, 650, LABEL, gold, "Conteúdo");
     text(s, 800, 251, 410, LABEL, gold, "Destino da instalação");
 
-    const char *choice = show_update ? (show_base ? "Base + update" : "Só o update") : "Só a base";
-    text(s, 70, 303, 650, SUBTITLE, bright, choice);
-    if (paired && !ready) {
-        char update_text[100];
-        if (update->version_known) snprintf(update_text, sizeof update_text, "Update disponível · v%u", update->version);
-        else snprintf(update_text, sizeof update_text, "Update disponível");
-        text(s, 70, 359, 650, BODY, quiet, update_text);
-    } else if (ready && !show_base) {
-        text(s, 70, 359, 650, BODY, quiet, "Base já instalada");
-    }
+    char dlc_label[36];
+    if (dlcs) snprintf(dlc_label, sizeof dlc_label, "DLCs (%zu)", dlcs);
+    else snprintf(dlc_label, sizeof dlc_label, "DLCs");
+    content_check(s, 70, "Base", true, show_base, !ready && content_focus == 0);
+    content_check(s, 292, "Update", paired, show_update, !ready && content_focus == 1);
+    content_check(s, 514, dlc_label, dlcs != 0, show_dlc, !ready && content_focus == 2);
+    if (!ready) text(s, 70, 367, 650, SMALL, quiet, "Use ↑/↓ para escolher e X para marcar.");
     fill(s, 70, 403, 654, 1, edge);
     text(s, 70, 433, 342, BODY, quiet, ready ? "Tamanho conferido" : "Tamanho do download");
     right_text(s, 724, 418, 345, SUBTITLE, bright, size);
     if (item->requirement[0])
         paragraph(s, 70, 491, 650, SMALL, quiet, item->requirement, 2);
     storage_row(s, 299, INST_STORAGE_SD, "Cartão microSD");
-    storage_row(s, 396, INST_STORAGE_NAND, "Memória interna");
+    storage_row(s, 396, INST_STORAGE_NAND, "emuNAND/NAND");
     text(s, 800, 522, 412, SMALL, quiet, "Os downloads ficam no microSD.");
 }
 
@@ -352,6 +380,14 @@ static void draw_catalog(Surface s, size_t server, size_t selected, const size_t
     if (*filter) {
         snprintf(totals, sizeof totals, "Busca · %s", filter);
         text(s, 500, 120, 440, SMALL, quiet, totals);
+    }
+    if (matches || queue_count) {
+        char queue[132];
+        if (queue_count)
+            snprintf(queue, sizeof queue, "− Marcar  ·  ZR Iniciar fila (%zu)  ·  %s", queue_count,
+                     install_storage == INST_STORAGE_SD ? "microSD" : "emuNAND/NAND");
+        else snprintf(queue, sizeof queue, "− Marcar jogo para a fila");
+        text(s, 42, 142, 1196, SMALL, soft_gold, queue);
     }
     box(s, 42, 162, 1196, 433, edge, shelf);
     if (!matches) {
@@ -380,7 +416,13 @@ static void draw_catalog(Surface s, size_t server, size_t selected, const size_t
         bool focus = i == selected;
         box(s, 56, y, 1168, 40, focus ? gold : shelf, focus ? gold_tint : tile);
         if (focus) fill(s, 61, y + 8, 3, 24, gold);
-        text(s, 76, y + 6, 705, BODY, focus ? gold : bright, game_name(item));
+        if (item->queue_order) {
+            box(s, 74, y + 9, 22, 22, gold, gold);
+            fill(s, 79, y + 19, 7, 3, canvas);
+            fill(s, 84, y + 16, 7, 3, canvas);
+        }
+        text(s, item->queue_order ? 105 : 76, y + 6, item->queue_order ? 676 : 705,
+             BODY, focus ? gold : bright, game_name(item));
         const char *ext = strrchr(item->file, '.');
         if (ext) text(s, 805, y + 8, 118, SMALL, bright, ext + 1);
         if (item->update_index < count) text(s, 945, y + 8, 125, SMALL, gold, "Disponível");
@@ -399,8 +441,8 @@ static void draw_hud(size_t server, size_t selected, const size_t *visible, size
         const Item *item = &items[visible[selected]];
         draw_details(s, item, ready);
         key_hint(s, &x, "A", ready ? "Instalar" : "Baixar seleção", true);
-        if (!ready && item->update_index < count)
-            key_hint(s, &x, "X", include_update ? "Só a base" : "Incluir update", false);
+        if (!ready)
+            key_hint(s, &x, "X", "Marcar / desmarcar", false);
         key_hint(s, &x, "ZR", "Trocar destino", false);
         key_hint(s, &x, "B", "Voltar", false);
     } else {

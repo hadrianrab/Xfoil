@@ -58,7 +58,7 @@ static void catalog_identity(Item *item)
     for (const char *p = label; *p && n < sizeof item->match_name - 1; ++p) {
         const char *marker = (*p == '[' || *p == '(') ? p + 1 : p;
         if (n && (marker != p || !isalnum((unsigned char)p[-1])) &&
-            (update_marker(marker) || version_marker(marker) || !strncasecmp(marker, "0100", 4)))
+            (update_marker(marker) || token(marker, "dlc") || token(marker, "aoc") || version_marker(marker) || !strncasecmp(marker, "0100", 4)))
             break;
         if (*p == '.' && (token(p + 1, "nsp") || token(p + 1, "xci") || token(p + 1, "nsz")))
             break;
@@ -170,6 +170,13 @@ static bool find_download_pair(const Item *item, const Item **base, const Item *
     return true;
 }
 
+static bool belongs_dlc(const Item *base, const Item *addon)
+{
+    if (!addon->addon || !title_package(addon->file)) return false;
+    if (base->title_id && addon->title_id)
+        return addon->title_id >= 0x1000 && ((addon->title_id & ~0xFFFULL) - 0x1000) == base->title_id;
+    return base->match_name[0] && !strcmp(base->match_name, addon->match_name);
+}
 static void receipt_path(const Item *item, char path[160])
 {
     snprintf(path, 160, DATA "/installed/%s-%s.txt", item->md5 ? "md5" : "sha256", item->hash);
@@ -209,24 +216,42 @@ static void remember_installed(const Item *item, const InstResult *result)
     remove(temp);
 }
 
-static bool download_selected(const Item *item)
+static bool download_selected(const Item *base)
 {
-    const Item *base, *update;
-    bool paired = find_download_pair(item, &base, &update);
-    pending_packages[0] = pending_packages[1] = NULL;
-    if (!paired || !include_update) update = NULL;
-    size_t pending = 0;
-    if (!item_installed(base)) pending_packages[pending++] = base;
-    if (update && !item_installed(update)) pending_packages[pending++] = update;
-    if (!pending) {
-        snprintf(status, sizeof status, "%s", update ?
-                 "A base e este update já estão instalados." : "A base já está instalada.");
+    const Item *update = base->update_index < count ? &items[base->update_index] : NULL;
+    pending_count = 0;
+    selection_satisfied = false;
+    bool installed = item_installed(base);
+    const Item **plan = realloc(pending_packages, (count + 2) * sizeof *plan);
+    if (!plan) {
+        snprintf(status, sizeof status, "Memória insuficiente para preparar a seleção.");
         return false;
     }
-    if (title_package(base->file) && !preflight_download(pending_packages, pending)) return false;
-    for (size_t i = 0; i < pending; ++i)
-        if (!download(pending_packages[i])) return false;
-    if (pending_packages[0] == update)
-        snprintf(status, sizeof status, "Base já instalada. Apenas o update será instalado.");
+    pending_packages = plan;
+    if (include_base && !installed) plan[pending_count++] = base;
+    if (include_update && update && !item_installed(update)) plan[pending_count++] = update;
+    if (include_dlc) {
+        for (size_t i = 0; i < count; ++i) {
+            const Item *dlc = &items[i];
+            if (!belongs_dlc(base, dlc) || item_installed(dlc)) continue;
+            bool duplicate = false;
+            for (size_t j = 0; j < pending_count; ++j)
+                if (plan[j]->size == dlc->size && !strcmp(plan[j]->hash, dlc->hash))
+                    duplicate = true;
+            if (!duplicate) plan[pending_count++] = dlc;
+        }
+    }
+    if (!pending_count) {
+        selection_satisfied = installed && include_base;
+        snprintf(status, sizeof status, "Nenhum conteúdo selecionado precisa ser baixado.");
+        return false;
+    }
+    if (!include_base && !installed) {
+        snprintf(status, sizeof status, "Selecione a base ou instale-a antes dos complementos.");
+        return false;
+    }
+    if (title_package(base->file) && !preflight_download(plan, pending_count)) return false;
+    for (size_t i = 0; i < pending_count; ++i)
+        if (!download(plan[i])) return false;
     return true;
 }

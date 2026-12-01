@@ -15,7 +15,7 @@
 #include "installer.h"
 
 #define DATA "sdmc:/switch/xfoil"
-#define APP_VERSION "0.6.0-dev.6"
+#define APP_VERSION "0.7.0"
 #define DOWNLOADS DATA "/downloads"
 #define URL_CAP 1024
 #define MAX_REMOTE_ITEMS 8000
@@ -31,10 +31,10 @@ typedef struct {
     char title[97], game[97], requirement[97], file[97], url[URL_CAP], hash[65];
     char install_group[65], install_role[12];
     curl_off_t size;
-    bool md5, update, addon, version_known;
+    bool md5, update, addon, version_known, duplicate;
     uint64_t title_id;
     uint32_t version;
-    size_t update_index;
+    size_t update_index, queue_order;
     char match_name[97];
 } Item;
 
@@ -75,8 +75,13 @@ static int64_t install_free_bytes[2] = { -1, -1 };
 static bool installer_ready;
 static bool find_download_pair(const Item *item, const Item **base, const Item **update);
 static void link_catalog_updates(void);
-static bool include_update;
-static const Item *pending_packages[2];
+static bool include_base, include_update, include_dlc;
+static unsigned content_focus;
+static const Item **pending_packages;
+static size_t pending_count;
+static size_t queue_count, queue_next;
+static bool user_cancelled, selection_satisfied, queue_running;
+static bool belongs_dlc(const Item *base, const Item *addon);
 
 static const char *game_name(const Item *item);
 #include "hud.inc"
@@ -566,7 +571,8 @@ static int progress(void *opaque, curl_off_t total, curl_off_t now,
     (void)upload_now;
     Transfer *transfer = opaque;
     padUpdate(&pad);
-    if (!appletMainLoop() || (padGetButtonsDown(&pad) & HidNpadButton_B)) {
+    if (padGetButtonsDown(&pad) & HidNpadButton_B) user_cancelled = true;
+    if (!appletMainLoop() || user_cancelled) {
         transfer->stopped = true;
         return 1;
     }
@@ -689,6 +695,40 @@ static int compare_local_title(const void *left, const void *right)
     int by_game = strcasecmp(game_name(a), game_name(b));
     return by_game ? by_game : compare_local_url(a, b);
 }
+static int compare_base_content(const Item *a, const Item *b)
+{
+    if (a->size != b->size) return a->size < b->size ? -1 : 1;
+    if (a->md5 != b->md5) return a->md5 ? -1 : 1;
+    int hash = strcmp(a->hash, b->hash);
+    if (hash) return hash;
+    const char *a_ext = strrchr(a->file, '.'), *b_ext = strrchr(b->file, '.');
+    return strcasecmp(a_ext, b_ext);
+}
+
+static int compare_base_pointer(const void *left, const void *right)
+{
+    const Item *a = *(Item *const *)left, *b = *(Item *const *)right;
+    int content = compare_base_content(a, b);
+    if (content) return content;
+    if ((a->update_index < count) != (b->update_index < count))
+        return a->update_index < count ? -1 : 1;
+    return (a > b) - (a < b);
+}
+
+static void hide_duplicate_bases(void)
+{
+    if (count < 2) return;
+    Item **bases = malloc(count * sizeof *bases);
+    if (!bases) return;
+    size_t length = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (!items[i].update && !items[i].addon && title_package(items[i].file))
+            bases[length++] = &items[i];
+    qsort(bases, length, sizeof *bases, compare_base_pointer);
+    for (size_t i = 1; i < length; ++i)
+        if (!compare_base_content(bases[i-1], bases[i])) bases[i]->duplicate = true;
+    free(bases);
+}
 static void load_catalog(const char *source)
 {
     bool local = local_catalog_mode;
@@ -715,9 +755,11 @@ static void load_catalog(const char *source)
         valid_count = unique;
         qsort(replacement, valid_count, sizeof *replacement, compare_local_title);
         free(items);
+        queue_count = queue_next = 0;
         items = replacement;
         count = valid_count;
         link_catalog_updates();
+        hide_duplicate_bases();
         snprintf(status, sizeof status, failed_pages ?
                  "Catálogo parcial: %zu arquivos; %zu lista(s) falharam." :
                  "Biblioteca: %zu arquivos em %zu listas.",
@@ -769,9 +811,11 @@ static void load_catalog(const char *source)
     if (!local) remove(path);
     if (valid_catalog) {
         free(items);
+        queue_count = queue_next = 0;
         items = replacement;
         count = valid_count;
         link_catalog_updates();
+        hide_duplicate_bases();
         snprintf(status, sizeof status, "%zu arquivos com checksum válido.", count);
     } else if (result != CURLE_OK) {
         if (private_catalog && transfer.http_status == 401)
@@ -969,7 +1013,7 @@ static bool preflight_download(const Item *const *packages, size_t count)
         if (!require_space("microSD para o download", download_bytes, free_bytes)) return false;
     }
     refresh_install_space();
-    return require_space(install_storage == INST_STORAGE_SD ? "microSD" : "memória interna",
+    return require_space(install_storage == INST_STORAGE_SD ? "microSD" : "emuNAND/NAND",
                          install_estimate + (install_storage == INST_STORAGE_SD ? download_bytes : 0),
                          install_free_bytes[install_storage]);
 }
@@ -1027,7 +1071,8 @@ static bool install_cancel(void *user)
 {
     (void)user;
     padUpdate(&pad);
-    return (padGetButtonsDown(&pad) & HidNpadButton_B) != 0;
+    if (padGetButtonsDown(&pad) & HidNpadButton_B) user_cancelled = true;
+    return user_cancelled || !appletMainLoop();
 }
 
 static bool install_selected(void)
@@ -1036,48 +1081,48 @@ static bool install_selected(void)
         snprintf(status, sizeof status, "Serviços de instalação indisponíveis neste ambiente.");
         return false;
     }
-    const Item *sequence[2] = { NULL, NULL };
+    const Item **sequence = pending_packages;
     size_t pending = 0;
-    for (size_t i = 0; i < 2 && pending_packages[i]; ++i)
+    for (size_t i = 0; i < pending_count; ++i)
         if (!item_installed(pending_packages[i])) sequence[pending++] = pending_packages[i];
+    pending_count = pending;
     if (!pending) {
         snprintf(status, sizeof status, "O conteúdo selecionado já está instalado.");
         return true;
     }
-    char path[2][256], error[160];
-    InstInfo info[2];
+    char path[256], error[160];
+    InstInfo info;
     uint64_t required = INST_SPACE_MARGIN;
-    for (size_t i = 0; i < 2 && sequence[i]; ++i) {
-        snprintf(path[i], sizeof path[i], DOWNLOADS "/%s", sequence[i]->file);
+    for (size_t i = 0; i < pending; ++i) {
+        snprintf(path, sizeof path, DOWNLOADS "/%s", sequence[i]->file);
         draw_package_progress("Instalação", game_name(sequence[i]), "Conferindo pacote", NULL, NULL, NULL, NULL, -1, NULL);
-        if (!installer_inspect(path[i], &info[i], error, sizeof error)) {
+        if (!installer_inspect(path, &info, error, sizeof error)) {
             snprintf(status, sizeof status, "%s", error);
             return false;
         }
-    }
-    for (size_t i = 0; i < pending; ++i) {
-        if (info[i].nca_bytes > UINT64_MAX - required) {
+        if (info.nca_bytes > UINT64_MAX - required) {
             snprintf(status, sizeof status, "O tamanho de instalação é inválido.");
             return false;
         }
-        required += info[i].nca_bytes;
+        required += info.nca_bytes;
     }
     refresh_install_space();
-    if (!require_space(install_storage == INST_STORAGE_SD ? "microSD" : "memória interna",
+    if (!require_space(install_storage == INST_STORAGE_SD ? "microSD" : "emuNAND/NAND",
                        required, install_free_bytes[install_storage]))
         return false;
-    bool changed = false;
-    for (size_t i = 0; i < 2 && sequence[i]; ++i) {
+    bool changed = false, cleaned = true;
+    for (size_t i = 0; i < pending; ++i) {
+        snprintf(path, sizeof path, DOWNLOADS "/%s", sequence[i]->file);
         InstResult result;
         InstallProgressView view = { .item = sequence[i] };
-        const char *destination = install_storage == INST_STORAGE_SD ? "microSD" : "Memória interna";
-        const char *package = sequence[1] ? (i ? "2 de 2 · Update" : "1 de 2 · Base") : sequence[i]->update ? "Update" : "Base";
+        const char *destination = install_storage == INST_STORAGE_SD ? "microSD" : "emuNAND/NAND";
+        const char *package = sequence[i]->addon ? "DLC" : sequence[i]->update ? "Update" : "Base";
         const char *format = strrchr(sequence[i]->file, '.');
-        snprintf(view.context, sizeof view.context, "%s  ·  %s  ·  %s  ·  %u arquivos de conteúdo",
-                 destination, package, format ? format + 1 : "", (unsigned)info[i].nca_count);
+        snprintf(view.context, sizeof view.context, "%s  ·  %zu de %zu  ·  %s  ·  %s",
+                 destination, i + 1, pending, package, format ? format + 1 : "");
         draw_package_progress("Instalação", game_name(view.item), "Preparando instalação",
                               view.context, NULL, NULL, NULL, -1, "Cancelar instalação");
-        if (!installer_install(path[i], install_storage, install_progress, install_cancel, &view,
+        if (!installer_install(path, install_storage, install_progress, install_cancel, &view,
                                &result, error, sizeof error)) {
             snprintf(status, sizeof status, "%s%.134s", i ? "Base instalada. " : "", error);
             refresh_install_space();
@@ -1085,15 +1130,63 @@ static bool install_selected(void)
         }
         remember_installed(sequence[i], &result);
         changed |= !result.already_installed;
+        if (queue_running && remove(path) && errno != ENOENT) cleaned = false;
     }
-    bool cleaned = true;
-    for (size_t i = 0; i < 2 && sequence[i]; ++i)
-        if (remove(path[i]) && errno != ENOENT) cleaned = false;
+    if (!queue_running) {
+        for (size_t i = 0; i < pending; ++i) {
+            snprintf(path, sizeof path, DOWNLOADS "/%s", sequence[i]->file);
+            if (remove(path) && errno != ENOENT) cleaned = false;
+        }
+    }
     snprintf(status, sizeof status, "%s", !changed ? "O conteúdo selecionado já estava instalado." : cleaned ? "Instalação concluída." : "Instalado. O download ficou no microSD.");
     refresh_install_space();
     return true;
 }
 
+static void run_queue(void)
+{
+    size_t completed = 0, failed = 0, last = 0;
+    char error[110] = "";
+    include_base = include_update = include_dlc = true;
+    queue_running = true;
+    user_cancelled = false;
+    while (appletMainLoop() && !user_cancelled) {
+        Item *next = NULL;
+        for (size_t i = 0; i < count; ++i) {
+            Item *item = &items[i];
+            if (item->queue_order > last && (!next || item->queue_order < next->queue_order))
+                next = item;
+        }
+        if (!next) break;
+        last = next->queue_order;
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad) & HidNpadButton_B) {
+            user_cancelled = true;
+            break;
+        }
+        bool downloaded = download_selected(next);
+        bool ok = downloaded ? install_selected() : selection_satisfied;
+        if (user_cancelled || !appletMainLoop()) break;
+        if (ok) {
+            ++completed;
+            next->queue_order = 0;
+            --queue_count;
+        } else {
+            ++failed;
+            snprintf(error, sizeof error, "%.20s · %.83s", game_name(next), status);
+        }
+    }
+    if (user_cancelled)
+        snprintf(status, sizeof status, "Fila pausada. %zu concluído(s), %zu falha(s), %zu na fila.",
+                 completed, failed, queue_count);
+    else if (failed)
+        snprintf(status, sizeof status, "Fila: %zu concluído(s), %zu falha(s). %s", completed, failed, error);
+    else
+        snprintf(status, sizeof status, "Fila concluída. %zu jogo(s) processado(s).", completed);
+    user_cancelled = false;
+    queue_running = false;
+    if (!queue_count) queue_next = 0;
+}
 static bool keyboard(char *text, size_t size, const char *prompt)
 {
     SwkbdConfig keyboard_config;
@@ -1293,6 +1386,7 @@ int main(void)
             } else {
                 snprintf(status, sizeof status, "Memória insuficiente para exibir o catálogo.");
                 free(items);
+                queue_count = queue_next = 0;
                 items = NULL;
                 count = 0;
             }
@@ -1301,7 +1395,7 @@ int main(void)
             matches = 0;
             for (size_t i = 0; i < count; ++i) {
                 const Item *item = &items[i];
-                if (item->update || item->addon) continue;
+                if (item->update || item->addon || item->duplicate) continue;
                 const Item *update = item->update_index < count ? &items[item->update_index] : NULL;
                 if (contains(item->title, filter) || contains(item->game, filter) ||
                     (update && (contains(update->title, filter) || contains(update->game, filter))))
@@ -1329,14 +1423,22 @@ int main(void)
             redraw = true;
             continue;
         }
-        if (confirm && !ready && matches && (buttons & HidNpadButton_X)) {
-            const Item *base, *update;
-            if (find_download_pair(&items[visible[selected]], &base, &update)) {
-                include_update = !include_update;
-                status[0] = 0;
-                redraw = true;
-                continue;
+        if (confirm && !ready && matches &&
+            (buttons & (HidNpadButton_AnyUp | HidNpadButton_AnyDown | HidNpadButton_X))) {
+            const Item *base = &items[visible[selected]];
+            if (buttons & HidNpadButton_AnyUp) content_focus = (content_focus + 2) % 3;
+            if (buttons & HidNpadButton_AnyDown) content_focus = (content_focus + 1) % 3;
+            if (buttons & HidNpadButton_X) {
+                if (content_focus == 0) include_base = !include_base;
+                if (content_focus == 1 && base->update_index < count) include_update = !include_update;
+                if (content_focus == 2) {
+                    for (size_t i = 0; i < count; ++i)
+                        if (belongs_dlc(base, &items[i])) { include_dlc = !include_dlc; break; }
+                }
             }
+            status[0] = 0;
+            redraw = true;
+            continue;
         }
         if (confirm && matches && (buttons & HidNpadButton_ZR)) {
             install_storage = install_storage == INST_STORAGE_SD ? INST_STORAGE_NAND : INST_STORAGE_SD;
@@ -1347,15 +1449,35 @@ int main(void)
         if (confirm && matches && (buttons & HidNpadButton_A)) {
             const Item *item = &items[visible[selected]];
             if (ready) {
+                user_cancelled = false;
                 if (install_selected()) {
                     ready = false;
                     confirm = false;
                 }
             } else {
+                user_cancelled = false;
                 ready = download_selected(item) && title_package(item->file);
                 if (ready) refresh_install_space();
             }
         } else if (!confirm) {
+            if ((buttons & HidNpadButton_Minus) && matches && title_package(items[visible[selected]].file)) {
+                Item *item = &items[visible[selected]];
+                if (item->queue_order) {
+                    item->queue_order = 0;
+                    --queue_count;
+                } else {
+                    item->queue_order = ++queue_next;
+                    ++queue_count;
+                }
+                status[0] = 0;
+                redraw = true;
+                continue;
+            }
+            if ((buttons & HidNpadButton_ZR) && queue_count) {
+                run_queue();
+                redraw = true;
+                continue;
+            }
             if (buttons & HidNpadButton_ZL) {
                 if (installer_ready) manage_installed();
                 else snprintf(status, sizeof status, "Serviço de títulos indisponível.");
@@ -1374,6 +1496,7 @@ int main(void)
                     server = 0;
                 }
                 free(items);
+                queue_count = queue_next = 0;
                 items = NULL;
                 count = 0;
                 refresh_matches = true;
@@ -1393,7 +1516,8 @@ int main(void)
             if ((buttons & HidNpadButton_AnyUp) && selected) --selected;
             if ((buttons & HidNpadButton_A) && matches && count) {
                 confirm = true;
-                include_update = false;
+                include_base = include_update = include_dlc = true;
+                content_focus = 0;
                 refresh_install_space();
                 status[0] = 0;
             }
@@ -1411,6 +1535,7 @@ int main(void)
                     } else {
                         memcpy(sources[server], address, sizeof address);
                         free(items);
+                        queue_count = queue_next = 0;
                         items = NULL;
                         count = 0;
                         refresh_matches = true;
@@ -1440,6 +1565,7 @@ int main(void)
                         continue;
                     }
                     draw_task("Carregando catálogo", "Consultando a fonte selecionada.", "B", "Cancelar");
+                    user_cancelled = false;
                     load_catalog(sources[server]);
                     refresh_matches = true;
                 } else snprintf(status, sizeof status, "Informe primeiro um servidor HTTPS com X.");
@@ -1449,7 +1575,9 @@ int main(void)
         svcSleepThread(16000000);
     }
     free(items);
+    queue_count = queue_next = 0;
     free(visible);
+    free(pending_packages);
     wipe_secret(store_token, sizeof store_token);
     installer_exit();
     curl_global_cleanup();
